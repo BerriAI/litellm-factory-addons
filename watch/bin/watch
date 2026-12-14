@@ -77,8 +77,8 @@ slug="$(printf '%s' "$target" | tr '[:upper:]' '[:lower:]' | sed -E 's#https?://
 name="${name:-$(printf '%s' "w-$source_name${slug:+-$slug}" | cut -c1-40)}"
 mkdir -p "$state/$name"
 jq -n --arg name "$name" --arg source "$source_name" --arg target "$target" --argjson every "$every" \
-  --arg only "$only" --arg ignore "$ignore" --arg as "$as" \
-  '{name: $name, source: $source, target: $target, every: $every, only_from: $only, ignore: $ignore, as: $as}' > "$state/$name/watch.json"
+  --arg only "$only" --arg ignore "$ignore" --arg persona "$as" \
+  '{name: $name, source: $source, target: $target, every: $every, only_from: $only, ignore: $ignore, as: $persona}' > "$state/$name/watch.json"
 # The source is run once here, so a mistake (a wrong target, no access) is reported now and not in a job log.
 if ! WATCH_DIR="$state/$name" "$here/loop" --check "$name"; then
   rm -rf "${state:?}/$name"

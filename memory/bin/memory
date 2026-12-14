@@ -1,0 +1,123 @@
+#!/usr/bin/env bash
+# Notes that last across Factory sessions, kept one per file in the developer's own git repository.
+set -euo pipefail
+state="$HOME/.factory/memory"
+repo="$state/repo"
+here="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
+usage() {
+  cat <<'TEXT'
+memory: notes that last across sessions
+
+  memory search <words...>                  Memories that contain every word, newest first, with the matching lines.
+  memory list [-n <count>]                  The newest memories (default 30).
+  memory show <file>                        Print one memory.
+  memory add --title "<title>" [--tags a,b] "<text>"
+                                            Save a memory. The text may also come on standard input.
+  memory rm <file>                          Delete a memory.
+  memory use <repo>                         Choose the repository (owner/name on GitHub, or a git URL).
+TEXT
+}
+fail() { echo "memory: $*" >&2; exit 1; }
+ready() { [ -d "$repo/.git" ] || fail "no memory repository is set. Run: factory-addons memory use <owner/name>"; }
+pull() { git -C "$repo" pull -q --rebase 2>/dev/null || true; }
+# Pushes, rebasing onto what other sessions saved in the meantime. Each memory is its own file, so a rebase is clean.
+push() {
+  local branch try
+  branch="$(git -C "$repo" symbolic-ref --short HEAD)"
+  for try in 1 2 3 4 5; do
+    if git -C "$repo" push -q -u origin "$branch" 2>/dev/null; then return 0; fi
+    git -C "$repo" pull -q --rebase origin "$branch" 2>/dev/null || true
+    sleep "$try"
+  done
+  fail "saved here, but could not push to $(cat "$state/remote"). Check Repository access in Factory; the next memory command tries again."
+}
+title_of() { sed -n 's/^title: *//p' "$1" | head -1; }
+row() { printf '%s  %s\n' "${1#"$repo"/}" "$(title_of "$1")"; }
+files() { find "$repo" -name '*.md' -not -path '*/.git/*' -not -name README.md | sort -r; }
+
+case "${1:-}" in
+  use)
+    target="${2:?usage: memory use <repo>}"
+    case "$target" in *://* | git@*) url="$target" ;; *) url="https://github.com/$target" ;; esac
+    mkdir -p "$state"
+    if [ -d "$repo/.git" ] && [ "$(cat "$state/remote" 2>/dev/null)" = "$url" ]; then
+      pull
+    else
+      rm -rf "$repo"
+      git clone -q "$url" "$repo" 2>&1 | grep -v 'empty repository' >&2 || true
+      [ -d "$repo/.git" ] || fail "could not clone $url. Check that the repository exists and that the credential under Repository access in Factory can read it."
+      printf '%s' "$url" > "$state/remote"
+    fi
+    mkdir -p "$HOME/.factory/instructions.d"
+    cp "$here/instructions.md" "$HOME/.factory/instructions.d/50-memory.md"
+    echo "memory: using $url ($(files | wc -l) memories)"
+    ;;
+  search)
+    ready; shift
+    [ $# -gt 0 ] || fail "usage: memory search <words...>"
+    pull
+    found=0
+    while IFS= read -r file; do
+      for word in "$@"; do grep -qiF -- "$word" "$file" || continue 2; done
+      found=$((found + 1))
+      row "$file"
+      grep -iF -m 3 -- "$1" "$file" | grep -v '^title:' | sed 's/^/    /' || true
+    done < <(files)
+    [ "$found" -gt 0 ] || echo "No memory contains: $*"
+    ;;
+  list)
+    ready; pull
+    count=30; [ "${2:-}" = -n ] && count="${3:-30}"
+    files | head -n "$count" | while IFS= read -r file; do row "$file"; done
+    ;;
+  show)
+    ready
+    file="$repo/${2:?usage: memory show <file>}"
+    [ -f "$file" ] || fail "no such memory: $2"
+    cat "$file"
+    ;;
+  add)
+    ready; shift
+    title=""; tags=""; text=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --title) title="${2:-}"; shift 2 ;;
+        --tags) tags="${2:-}"; shift 2 ;;
+        *) text="${text:+$text }$1"; shift ;;
+      esac
+    done
+    [ -n "$text" ] || { [ -t 0 ] || text="$(cat)"; }
+    [ -n "$title" ] && [ -n "$text" ] || fail 'usage: memory add --title "<title>" [--tags a,b] "<text>"'
+    pull
+    slug="$(printf '%s' "$title" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]+/-/g; s/^-+|-+$//g' | cut -c1-50)"
+    # The random part keeps two sessions that save at the same moment from choosing the same file.
+    name="memories/$(date -u +%Y/%m)/$(date -u +%Y%m%d-%H%M%S)-${slug:-note}-$(od -An -N3 -tx1 /dev/urandom | tr -d ' \n').md"
+    mkdir -p "$repo/$(dirname "$name")"
+    {
+      echo "---"
+      echo "title: $title"
+      echo "tags: [${tags}]"
+      echo "date: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+      echo "session: ${FACTORY_SESSION_ID:-unknown}"
+      echo "---"
+      echo
+      printf '%s\n' "$text"
+    } > "$repo/$name"
+    git -C "$repo" add "$name"
+    git -C "$repo" commit -q -m "memory: $title"
+    push
+    echo "Saved $name"
+    ;;
+  rm)
+    ready
+    name="${2:?usage: memory rm <file>}"
+    [ -f "$repo/$name" ] || fail "no such memory: $name"
+    pull
+    git -C "$repo" rm -q "$name"
+    git -C "$repo" commit -q -m "memory: remove $name"
+    push
+    echo "Removed $name"
+    ;;
+  "" | -h | --help | help) usage ;;
+  *) usage; exit 1 ;;
+esac

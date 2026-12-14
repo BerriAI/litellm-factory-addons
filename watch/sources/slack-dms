@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# New direct messages to the bot. The position is the timestamp of the newest message seen across all of them.
+# Experimental: the Slack MCP server must have a tool that lists the bot's direct-message conversations. The
+# reference server has none, so name one as "dms_tool" in ~/.factory/watch/slack.json. It must return
+# {"channels": [{"id": ...}]}.
+set -euo pipefail
+. "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/slack"
+[ -n "$dms_tool" ] || { echo "watch: this Slack server has no tool set for listing direct messages. Set \"dms_tool\" in ~/.factory/watch/slack.json." >&2; exit 1; }
+all='[]'
+for channel in $(slack_call "$dms_tool" '{}' | jq -r '.channels[]?.id'); do
+  messages="$(slack_call "$history_tool" "$(jq -n --arg id "$channel" '{channel_id: $id, limit: 10}')" | jq -c --arg id "$channel" '[(.messages // [])[] | .channel = $id]')"
+  all="$(jq -n --argjson a "$all" --argjson b "$messages" '$a + $b')"
+done
+slack_events "$all" "sent to the bot directly"

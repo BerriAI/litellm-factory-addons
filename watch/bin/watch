@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+# Starts, lists and stops watches. A watch is a managed Factory job that runs one source in a loop (see ../loop).
+set -euo pipefail
+here="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
+state="$HOME/.factory/watch"
+usage() {
+  cat <<'TEXT'
+watch: wake this session's agent when something happens elsewhere
+
+  watch <source> <target> [options]   Start a watch. It returns at once; events arrive as messages.
+  watch list                          The watches in this session.
+  watch stop <name>                   End a watch.
+  watch logs <name>                   What a watch has printed.
+
+Sources
+  github-pr <owner/repo#number | pull request URL>
+        New comments, review comments and reviews on a pull request, and its merge or close.
+  slack-channel <channel id or name>  New messages in a channel the bot is in.
+  slack-thread <message link | channel:thread_ts>
+        New replies in one thread.
+  slack-dms                           New direct messages to the bot.
+        The Slack sources read Slack through a Slack server in LiteLLM's MCP gateway; see the add-ons README.
+
+Options
+  --every <seconds>     How often to check (default 30; 15 for a Slack channel or thread, 60 for Slack DMs).
+  --only-from <a,b>     React only to these authors (GitHub logins or Slack user ids).
+  --ignore <a,b>        Never react to these authors. Your own GitHub login is always ignored.
+  --as <name>           Slack: the name the bot answers under. Passed to you with each event.
+  --name <name>         The watch's name (default: made from the source and target).
+TEXT
+}
+fail() { echo "watch: $*" >&2; exit 1; }
+quote() { printf "'%s'" "${1//\'/\'\\\'\'}"; }
+
+case "${1:-}" in
+  "" | -h | --help | help) usage; exit 0 ;;
+  list)
+    found=0
+    for dir in "$state"/*/; do
+      [ -f "$dir/watch.json" ] || continue
+      found=1
+      jq -r '"\(.name)  \(.source) \(.target)  every \(.every)s"' "$dir/watch.json"
+    done
+    [ "$found" = 1 ] || echo "No watches. Start one with: watch <source> <target>"
+    exit 0
+    ;;
+  stop)
+    name="${2:?usage: watch stop <name>}"
+    factory job rm "$name" > /dev/null 2>&1 || true
+    rm -rf "${state:?}/$name"
+    echo "Stopped $name."
+    exit 0
+    ;;
+  logs) exec factory job logs "${2:?usage: watch logs <name>}" ;;
+esac
+
+source_name="$1"; shift
+[ -x "$here/sources/$source_name" ] || fail "no source named $source_name. Run watch --help."
+target=""; every=""; only=""; ignore=""; as=""; name=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --every) every="${2:?}"; shift 2 ;;
+    --only-from) only="${2:?}"; shift 2 ;;
+    --ignore) ignore="${2:?}"; shift 2 ;;
+    --as) as="${2:?}"; shift 2 ;;
+    --name) name="${2:?}"; shift 2 ;;
+    -*) fail "unknown option $1. Run watch --help." ;;
+    *) [ -z "$target" ] || fail "one target at a time"; target="$1"; shift ;;
+  esac
+done
+[ -n "$target" ] || [ "$source_name" = slack-dms ] || fail "what should be watched? Run watch --help."
+case "$source_name" in slack-dms) default=60 ;; slack-*) default=15 ;; *) default=30 ;; esac
+every="${every:-$default}"
+case "$every" in '' | *[!0-9]*) fail "--every takes a number of seconds" ;; esac
+[ "$every" -ge 5 ] || fail "--every must be at least 5 seconds"
+slug="$(printf '%s' "$target" | tr '[:upper:]' '[:lower:]' | sed -E 's#https?://[^/]+/##; s/[^a-z0-9]+/-/g; s/^-+|-+$//g' | cut -c1-24 | sed -E 's/-+$//')"
+name="${name:-$(printf '%s' "w-$source_name${slug:+-$slug}" | cut -c1-40)}"
+mkdir -p "$state/$name"
+jq -n --arg name "$name" --arg source "$source_name" --arg target "$target" --argjson every "$every" \
+  --arg only "$only" --arg ignore "$ignore" --arg as "$as" \
+  '{name: $name, source: $source, target: $target, every: $every, only_from: $only, ignore: $ignore, as: $as}' > "$state/$name/watch.json"
+# The source is run once here, so a mistake (a wrong target, no access) is reported now and not in a job log.
+if ! WATCH_DIR="$state/$name" "$here/loop" --check "$name"; then
+  rm -rf "${state:?}/$name"
+  exit 1
+fi
+factory job start --name "$name" --keep-awake --cwd "$HOME" -- "$(quote "$here/loop") $(quote "$name")" > /dev/null
+echo "Watching: $source_name $target, every $every seconds, as job $name."
+echo "New events arrive as messages. End your turn now; \`watch stop $name\` ends the watch."

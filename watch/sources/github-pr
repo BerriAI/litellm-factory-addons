@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# New comments, review comments and reviews on one pull request, and its merge or close.
+# The position is the time of the newest thing seen, with the pull request's state.
+set -euo pipefail
+target="${1:?usage: github-pr <owner/repo#number | pull request URL>}"
+if [[ "$target" =~ github\.com/([^/]+/[^/]+)/pull/([0-9]+) ]] || [[ "$target" =~ ^([^/]+/[^/#]+)#([0-9]+)$ ]]; then
+  repo="${BASH_REMATCH[1]}"; number="${BASH_REMATCH[2]}"
+else
+  echo "watch: write the pull request as owner/repo#123 or its URL" >&2; exit 1
+fi
+api() { gh api -H "Accept: application/vnd.github+json" "$@"; }
+pr="$(api "repos/$repo/pulls/$number")" || { echo "watch: cannot read $repo#$number. Check the name and the credential under Repository access in Factory." >&2; exit 1; }
+state="$(printf '%s' "$pr" | jq -r 'if .merged then "merged" else .state end')"
+since="${WATCH_CURSOR%%|*}"; before="${WATCH_CURSOR#*|}"
+now="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+if [ -z "${WATCH_CURSOR:-}" ]; then
+  jq -n --arg cursor "$now|$state" '{cursor: $cursor, events: []}'
+  exit 0
+fi
+me="$(api user -q .login 2>/dev/null || true)"
+comments="$(api --paginate "repos/$repo/issues/$number/comments?since=$since&per_page=100" | jq -s 'add // []')"
+inline="$(api --paginate "repos/$repo/pulls/$number/comments?since=$since&per_page=100" | jq -s 'add // []')"
+reviews="$(api --paginate "repos/$repo/pulls/$number/reviews?per_page=100" | jq -s 'add // []')"
+jq -n --arg since "$since" --arg before "$before" --arg state "$state" --arg me "$me" --arg now "$now" \
+  --arg repo "$repo" --arg number "$number" --arg only "${WATCH_ONLY_FROM:-}" --arg ignore "${WATCH_IGNORE:-}" \
+  --argjson comments "$comments" --argjson inline "$inline" --argjson reviews "$reviews" '
+  def list: split(",") | map(select(length > 0) | ascii_downcase);
+  def wanted: (.user.login // "" | ascii_downcase) as $who
+    | $who != ($me | ascii_downcase) and (($ignore | list) | index($who) | not) and ((($only | list) | length) == 0 or (($only | list) | index($who) != null));
+  def clip: if length > 4000 then .[0:4000] + " [cut]" else . end;
+  ([$comments[] | select(.created_at > $since) | {at: .created_at, who: .user.login, kind: "comment", where: .html_url, body: .body}]
+   + [$inline[] | select(.created_at > $since) | {at: .created_at, who: .user.login, kind: "review comment on \(.path)", where: .html_url, body: .body}]
+   + [$reviews[] | select(.submitted_at != null and .submitted_at > $since) | select((.body // "") != "" or .state != "COMMENTED")
+      | {at: .submitted_at, who: .user.login, kind: "review (\(.state | ascii_downcase))", where: .html_url, body: (.body // "")}]
+  ) as $all
+  | ($all | map(select({user: {login: .who}} | wanted)) | sort_by(.at)) as $new
+  | {
+      cursor: "\(([$all[].at] + [$since]) | max)|\($state)",
+      events: ([$new[] | "New \(.kind) on \($repo)#\($number) from @\(.who) (\(.where)):\n\(.body | clip)"]
+        + (if $state != $before and $state != "open" then ["Pull request \($repo)#\($number) is now \($state)."] else [] end))
+    }'

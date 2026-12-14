@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# The loop every watch runs as a managed job: ask the source what is new, tell the agent, remember the position.
+#
+# A source is an executable in sources/. It gets the target as $1, the saved position in WATCH_CURSOR (empty on the
+# first run) and the watch's options in WATCH_ONLY_FROM, WATCH_IGNORE and WATCH_AS. It prints one JSON object:
+#   {"cursor": "<new position>", "events": ["<text of one event>", ...]}
+# On the first run it returns the current position and no events, so only what happens after the watch starts is
+# reported. It knows one API and nothing about jobs or notifying.
+set -uo pipefail
+here="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+check=0
+if [ "${1:-}" = --check ]; then check=1; shift; fi
+name="${1:?usage: loop <watch name>}"
+dir="${WATCH_DIR:-$HOME/.factory/watch/$name}"
+config="$dir/watch.json"
+[ -f "$config" ] || { echo "watch: no watch named $name" >&2; exit 1; }
+field() { jq -r ".$1 // empty" "$config"; }
+source_name="$(field source)"; target="$(field target)"; every="$(field every)"
+export WATCH_ONLY_FROM="$(field only_from)" WATCH_IGNORE="$(field ignore)" WATCH_AS="$(field as)" WATCH_NAME="$name" WATCH_STATE="$dir"
+
+poll() {
+  WATCH_CURSOR="$(cat "$dir/cursor" 2>/dev/null || true)" "$here/sources/$source_name" "$target"
+}
+if [ "$check" = 1 ]; then
+  result="$(poll)" || exit 1
+  printf '%s' "$result" | jq -r '.cursor' > "$dir/cursor"
+  exit 0
+fi
+
+echo "watch $name: $source_name $target every ${every}s"
+failures=0
+while true; do
+  if result="$(poll)" && cursor="$(printf '%s' "$result" | jq -er '.cursor')"; then
+    failures=0
+    count="$(printf '%s' "$result" | jq '.events | length')"
+    sent=1
+    for ((i = 0; i < count; i++)); do
+      text="$(printf '%s' "$result" | jq -r ".events[$i]")"
+      if ! factory notify "watch $name: $text" > /dev/null; then sent=0; break; fi
+      echo "$(date -u +%FT%TZ) notified: ${text:0:120}"
+    done
+    # The position moves only when every event reached the agent, so a failed notification is sent again.
+    [ "$sent" = 1 ] && printf '%s' "$cursor" > "$dir/cursor"
+  else
+    failures=$((failures + 1))
+    echo "$(date -u +%FT%TZ) the source failed ($failures in a row)"
+  fi
+  # A source that keeps failing is asked less often, up to every ten minutes.
+  wait=$((every * (failures > 5 ? 20 : failures + 1)))
+  sleep "$((wait > 600 ? 600 : wait))"
+done

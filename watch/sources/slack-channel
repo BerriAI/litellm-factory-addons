@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# New messages in one Slack channel. The position is the timestamp of the newest message seen.
+# Experimental: needs a Slack MCP server with a bot token in LiteLLM, and the bot invited to the channel.
+set -euo pipefail
+. "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/slack"
+channel="${1:?usage: slack-channel <channel id or name>}"
+# A name is looked up once and kept; Slack's history call takes an id.
+if [[ ! "$channel" =~ ^[CGD][A-Z0-9]{6,}$ ]]; then
+  cached="$WATCH_STATE/channel-id"
+  if [ ! -s "$cached" ]; then
+    slack_call "$channels_tool" '{"limit": 1000}' | jq -er --arg name "${channel#\#}" '.channels[] | select(.name == $name) | .id' > "$cached" \
+      || { rm -f "$cached"; echo "watch: no Slack channel named $channel that the bot can see. Invite the bot to it, or give the channel id." >&2; exit 1; }
+  fi
+  channel="$(head -1 "$cached")"
+fi
+messages="$(slack_call "$history_tool" "$(jq -n --arg id "$channel" '{channel_id: $id, limit: 30}')" | jq -c '.messages // []')"
+slack_events "$messages" "in channel $channel"

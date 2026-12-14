@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+# The add-ons' own command. `setup` links every add-on into the session; the rest configure one add-on.
+set -euo pipefail
+root="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
+state="$HOME/.factory"
+usage() {
+  cat <<'TEXT'
+factory-addons: the LiteLLM Factory add-ons in this session
+
+  factory-addons setup                    Link every add-on's commands and instructions into this session.
+  factory-addons list                     Show what is installed and configured.
+  factory-addons update                   Fetch the newest add-ons and set them up again.
+  factory-addons skills add <repo> [dir]  Make every skill (a folder with a SKILL.md) in a git repository available to
+                                          the agent. <repo> is owner/name on GitHub or a git URL; [dir] limits it to
+                                          one folder of the repository.
+  factory-addons skills list
+  factory-addons memory use <repo>        Use a git repository as this developer's memory. <repo> is owner/name on
+                                          GitHub or a git URL. The agent then has the `memory` command.
+TEXT
+}
+url_of() { case "$1" in *://* | git@*) printf '%s' "$1" ;; *) printf 'https://github.com/%s' "$1" ;; esac; }
+slug_of() { printf '%s' "$1" | sed -E 's#^.*[:/]([^/]+/[^/]+)$#\1#; s#\.git$##; s#[^A-Za-z0-9._-]+#__#g'; }
+# Clones a repository, or brings an existing clone up to date. An unreachable remote keeps the copy already here.
+checkout() {
+  local url="$1" dir="$2"
+  if [ -d "$dir/.git" ]; then
+    git -C "$dir" pull -q --rebase 2>/dev/null || echo "factory-addons: could not update $dir; keeping the copy already here" >&2
+  else
+    mkdir -p "$(dirname "$dir")"
+    git clone -q "$url" "$dir"
+  fi
+}
+
+setup() {
+  mkdir -p "$state/bin" "$state/instructions.d" "$state/skills"
+  ln -sfn "$root/bin/factory-addons" "$state/bin/factory-addons"
+  for addon in memory skills watch; do
+    [ -x "$root/$addon/install.sh" ] && "$root/$addon/install.sh"
+  done
+  echo "factory-addons: memory, skills and watch are set up"
+}
+
+skills_add() {
+  local repo="${1:?usage: factory-addons skills add <repo> [dir]}" sub="${2:-}"
+  local dir="$state/addons-data/skills/$(slug_of "$repo")"
+  checkout "$(url_of "$repo")" "$dir"
+  local count=0 file skill name
+  while IFS= read -r file; do
+    skill="$(dirname "$file")"
+    name="$(basename "$skill")"
+    # A skill the developer put there by hand is left alone.
+    if [ -e "$state/skills/$name" ] && [ ! -L "$state/skills/$name" ]; then continue; fi
+    ln -sfn "$skill" "$state/skills/$name"
+    count=$((count + 1))
+  done < <(find "$dir/${sub}" -name SKILL.md -not -path '*/.git/*' -not -path '*/node_modules/*' | sort)
+  echo "factory-addons: $count skills from $repo are in $state/skills"
+}
+
+case "${1:-}" in
+  setup) setup ;;
+  update) exec bash "$root/install.sh" ;;
+  list)
+    echo "add-ons: $root ($(git -C "$root" rev-parse --short HEAD 2>/dev/null || echo unknown))"
+    echo "skills: $(find "$state/skills" -mindepth 1 -maxdepth 1 2>/dev/null | wc -l) in $state/skills"
+    echo "memory: $(cat "$state/memory/remote" 2>/dev/null || echo "not configured; run factory-addons memory use <repo>")"
+    ;;
+  skills)
+    case "${2:-}" in
+      add) shift 2; skills_add "$@" ;;
+      list) ls -1 "$state/skills" 2>/dev/null ;;
+      *) usage; exit 1 ;;
+    esac
+    ;;
+  memory)
+    [ "${2:-}" = use ] || { usage; exit 1; }
+    exec "$root/memory/bin/memory" use "${3:?usage: factory-addons memory use <repo>}"
+    ;;
+  "" | -h | --help | help) usage ;;
+  *) usage; exit 1 ;;
+esac

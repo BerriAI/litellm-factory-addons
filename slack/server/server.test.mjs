@@ -45,12 +45,22 @@ const rig = () => {
   const store = open(":memory:")
   const posted = []
   const slack = {
-    call: async (method, body) => (method === "chat.postMessage" ? (posted.push(body), { ts: `${1000 + posted.length}.000100` }) : {}),
+    files: {},
+    downloads: {},
+    call: async (method, body) => {
+      if (method === "chat.postMessage") return posted.push(body), { ts: `${1000 + posted.length}.000100` }
+      if (method === "files.info") {
+        if (!slack.files[body.file]) throw new Error("Slack files.info failed: file_not_found")
+        return { file: slack.files[body.file] }
+      }
+      return {}
+    },
+    download: async (url) => slack.downloads[url](),
     userName: async (id) => `name-of-${id}`,
     channelName: async (id) => `#chan-${id}`,
     channelId: async (target) => target,
   }
-  const config = { leaseSeconds: 60, people: ["BTEST"], peopleChannels: ["C0000001"], bearer: "token" }
+  const config = { leaseSeconds: 60, people: ["BTEST"], peopleChannels: ["C0000001"], bearer: "token", fileMaxBytes: 1024 }
   return { store, slack, config, posted, catalog: tools(config, store, slack) }
 }
 
@@ -108,4 +118,58 @@ test("MCP over HTTP: bearer token, tool list and a tool call", async () => {
   const failed = await (await rpc({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "slack_listen", arguments: { persona: "!" } } })).json()
   assert.equal(failed.result.isError, true)
   server.close()
+})
+
+const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 1, 2, 3])
+const slackFile = (id, extra = {}) => ({ id, name: `${id}.png`, mimetype: "image/png", size: png.length, url_private_download: `https://files.example/${id}`, ...extra })
+const served = (body, type = "image/png") => () => new Response(body, { headers: { "content-type": type } })
+
+test("files in a heard message reach the bot, and a file shared where a bot listens downloads", async () => {
+  const { store, slack, config, catalog } = rig()
+  await catalog.slack_listen.run({ persona: "Alice", session: "s1", channels: ["C0000001"], threads: ["C0000009:5.5"] })
+  const attached = { id: "F0000001", name: "screen.png", mimetype: "image/png", size: 76800, url_private: "https://files.example/x" }
+  await ingest(config, store, slack, { type: "message", subtype: "file_share", channel: "C0000009", channel_type: "channel", user: "U1", ts: "5.6", thread_ts: "5.5", text: "see this", files: [attached] })
+  const [event] = (await catalog.slack_poll.run({ persona: "Alice", session: "s1", cursor: 0 })).events
+  assert.deepEqual(event.files, [{ id: "F0000001", name: "screen.png", mimetype: "image/png", size: 76800 }])
+  // Seen in a heard thread, though nobody listens to the whole channel.
+  slack.files.F0000001 = slackFile("F0000001", { channels: ["C0000009"] })
+  slack.downloads["https://files.example/F0000001"] = served(png)
+  const got = await catalog.slack_file.run({ file: "F0000001" })
+  assert.deepEqual(Buffer.from(got.content_base64, "base64"), png)
+  assert.equal(got.mimetype, "image/png")
+  // Never seen, but shared in a channel a bot listens to.
+  slack.files.F0000002 = slackFile("F0000002", { channels: ["C0000001"] })
+  slack.downloads["https://files.example/F0000002"] = served(png)
+  assert.equal((await catalog.slack_file.run({ file: "F0000002" })).size, png.length)
+})
+
+test("a file shared only where no bot listens is refused", async () => {
+  const { slack, catalog } = rig()
+  await catalog.slack_listen.run({ persona: "Alice", session: "s1", channels: ["C0000001"] })
+  slack.files.F0000003 = slackFile("F0000003", { channels: ["C0000002"], ims: ["D0000001"] })
+  slack.downloads["https://files.example/F0000003"] = () => assert.fail("must not download")
+  await assert.rejects(catalog.slack_file.run({ file: "F0000003" }), /not shared in a channel, thread or direct message that a Factory bot listens to/)
+  await assert.rejects(catalog.slack_file.run({ file: "../etc" }), /Slack file id/)
+})
+
+test("a file over the size limit is refused, by its listed size or while downloading", async () => {
+  const { slack, catalog } = rig()
+  await catalog.slack_listen.run({ persona: "Alice", session: "s1", channels: ["C0000001"] })
+  slack.files.F0000004 = slackFile("F0000004", { channels: ["C0000001"], size: 5000 })
+  slack.downloads["https://files.example/F0000004"] = () => assert.fail("must not download")
+  await assert.rejects(catalog.slack_file.run({ file: "F0000004" }), /is 5 KB, larger than the 1 KB limit set by SLACK_FILE_MAX_BYTES/)
+  slack.files.F0000005 = slackFile("F0000005", { channels: ["C0000001"] })
+  slack.downloads["https://files.example/F0000005"] = served(Buffer.alloc(5000))
+  await assert.rejects(catalog.slack_file.run({ file: "F0000005" }), /larger than/)
+})
+
+test("an HTML sign-in page instead of the file, or a missing scope, says files:read is missing", async () => {
+  const { slack, catalog } = rig()
+  await catalog.slack_listen.run({ persona: "Alice", session: "s1", dms: true })
+  slack.files.F0000006 = slackFile("F0000006", { ims: ["D0000001"] })
+  slack.downloads["https://files.example/F0000006"] = served("<!DOCTYPE html><html><body>Sign in</body></html>", "text/html; charset=utf-8")
+  await assert.rejects(catalog.slack_file.run({ file: "F0000006" }), /lacks the files:read scope/)
+  const call = slack.call
+  slack.call = async (method) => (method === "files.info" ? Promise.reject(new Error("Slack files.info failed: missing_scope")) : call(method))
+  await assert.rejects(catalog.slack_file.run({ file: "F0000006" }), /lacks the files:read scope/)
 })

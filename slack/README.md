@@ -12,7 +12,9 @@ One Slack app ("Factory") is shared by every bot. A bot is a name (a persona) he
 
 Create a Slack app from `server/manifest.yaml` at api.slack.com/apps, install it, and take two values: the Bot User OAuth Token (`xoxb-`), and an app-level token with the `connections:write` scope (`xapp-`). The app uses Socket Mode, so Slack needs no public address for it.
 
-Run the server. It is three files with no dependencies beyond Node 24. `server/Dockerfile` builds an image and `server/kubernetes.yaml` runs it as one replica with a small disk, reachable only from the LiteLLM gateway's pods. It reads `SLACK_BOT_TOKEN`, `SLACK_APP_TOKEN` and `MCP_BEARER_TOKEN` (a long random string that LiteLLM must present) from the environment.
+The manifest's bot scopes are what the server uses: reading and joining channels, private channels and direct messages (`channels:*`, `groups:*`, `im:*`, `app_mentions:read`), posting under a bot's name (`chat:write`, `chat:write.customize`), looking up names (`users:read`), and downloading files people post (`files:read`). An app created before `files:read` was added needs it added and the app reinstalled; until then file downloads fail with an error that says so.
+
+Run the server. It is three files with no dependencies beyond Node 24. `server/Dockerfile` builds an image and `server/kubernetes.yaml` runs it as one replica with a small disk, reachable only from the LiteLLM gateway's pods. It reads `SLACK_BOT_TOKEN`, `SLACK_APP_TOKEN` and `MCP_BEARER_TOKEN` (a long random string that LiteLLM must present) from the environment, and optionally `SLACK_FILE_MAX_BYTES`, the largest file it downloads (10 MB by default).
 
 Register it in LiteLLM under MCP Servers: name `slack`, transport HTTP, URL `http://factory-slack.factory-slack.svc.cluster.local:8080/mcp`, bearer token authentication with the `MCP_BEARER_TOKEN` value. Give the keys or teams of the developers who may run bots access to it. Sessions whose server has another name set `FACTORY_SLACK_SERVER`.
 
@@ -47,8 +49,10 @@ Access is per server, not per channel or per developer. LiteLLM decides which ke
 
 The pull request permission is an instruction to the agent, not an enforced control. A child started for someone else's request still holds the developer's GitHub credential and is only told not to use it for writes.
 
+Files posted in a message (screenshots, mostly) are listed with it by id, name, type and size, and `slack-bot file <id>` downloads one into the session so the agent can look at it. The server only hands out files shared in a channel, thread or direct message that some bot listens to, and refuses files over the size limit.
+
 The hint in a shared channel is posted by an agent, so it waits if that agent is in the middle of something.
 
 Each bot keeps one session's machine running, which counts toward Factory's limit on sessions a developer can hold awake. Deleting the bot's session deletes its children.
 
-Not handled: files and images in messages, reactions, slash commands, and a separate `@mention` per bot (that needs one Slack app per bot).
+Not handled: reactions, slash commands, and a separate `@mention` per bot (that needs one Slack app per bot).

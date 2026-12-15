@@ -34,10 +34,10 @@ checkout() {
 setup() {
   mkdir -p "$state/bin" "$state/instructions.d" "$state/skills"
   ln -sfn "$root/bin/factory-addons" "$state/bin/factory-addons"
-  for addon in memory skills watch; do
+  for addon in memory skills watch slack; do
     [ -x "$root/$addon/install.sh" ] && "$root/$addon/install.sh"
   done
-  echo "factory-addons: memory, skills and watch are set up"
+  echo "factory-addons: memory, skills, watch and slack are set up"
 }
 
 skills_add() {

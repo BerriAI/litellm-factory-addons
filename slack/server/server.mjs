@@ -1,0 +1,347 @@
+// A reference Slack server for LiteLLM Factory bots. One Slack app, many bots: each bot is a persona (a name the
+// app posts under) owned by one Factory session. Slack pushes events here over Socket Mode, so nothing is exposed
+// to the internet; sessions reach the tools below through the LiteLLM MCP gateway.
+//
+// No dependencies: Node 24 has WebSocket, fetch and SQLite built in.
+import http from "node:http"
+import { timingSafeEqual } from "node:crypto"
+import { open } from "./store.mjs"
+import { route } from "./route.mjs"
+
+const env = (name, fallback) => process.env[name] ?? fallback
+const list = (value) => (value ?? "").split(",").map((item) => item.trim()).filter(Boolean)
+
+export const settings = () => ({
+  botToken: env("SLACK_BOT_TOKEN"),
+  appToken: env("SLACK_APP_TOKEN"),
+  bearer: env("MCP_BEARER_TOKEN"),
+  port: Number(env("PORT", "8080")),
+  database: env("SLACK_DATABASE", "/data/slack.db"),
+  api: env("SLACK_API_URL", "https://slack.com/api"),
+  // A bot that has not polled for this long no longer counts as present in its channels.
+  leaseSeconds: Number(env("SLACK_LEASE_SECONDS", "60")),
+  // Bots ignore other bots. Messages from these bot or user ids are treated as written by people, for testing.
+  people: list(env("SLACK_TREAT_AS_PEOPLE")),
+  peopleChannels: list(env("SLACK_TREAT_AS_PEOPLE_CHANNELS")),
+})
+
+export const slackClient = (config, store) => {
+  const call = async (method, body, token = config.botToken) => {
+    for (let attempt = 0; ; attempt++) {
+      const response = await fetch(`${config.api}/${method}`, {
+        method: "POST",
+        // Form encoding, because Slack's read methods ignore arguments sent as JSON.
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/x-www-form-urlencoded; charset=utf-8" },
+        body: new URLSearchParams(Object.entries(body ?? {}).filter(([, value]) => value !== undefined && value !== "").map(([key, value]) => [key, String(value)])),
+      })
+      if (response.status === 429 && attempt < 8) {
+        await new Promise((resolve) => setTimeout(resolve, 1000 * Number(response.headers.get("retry-after") ?? 1)))
+        continue
+      }
+      const result = await response.json()
+      if (!result.ok) throw new Error(`Slack ${method} failed: ${result.error}`)
+      return result
+    }
+  }
+  const users = new Map()
+  const channels = new Map()
+  return {
+    call,
+    userName: async (id) => {
+      if (!id) return "unknown"
+      if (!users.has(id))
+        users.set(id, await call("users.info", { user: id }).then((r) => r.user.profile?.display_name || r.user.real_name || r.user.name, () => id))
+      return users.get(id)
+    },
+    channelName: async (id) => {
+      if (!channels.has(id))
+        channels.set(id, await call("conversations.info", { channel: id }).then((r) => (r.channel.is_im ? "a direct message" : `#${r.channel.name}`), () => id))
+      return channels.get(id)
+    },
+    // Accepts an id, a name or #name. Names are looked up among the channels the app is in first, then in the whole
+    // workspace. Every name seen is remembered, because listing a large workspace is slow and rate limited.
+    channelId: async (target) => {
+      const name = target.replace(/^#/, "")
+      if (/^[CGD][A-Z0-9]{6,}$/.test(name)) return name
+      const known = store.channel(name)
+      if (known) return known
+      const scan = async (method, extra) => {
+        for (let cursor = "", pages = 0; pages < 40; pages++) {
+          const page = await call(method, { types: "public_channel,private_channel", exclude_archived: true, limit: 1000, cursor, ...extra })
+          for (const channel of page.channels) store.remember(channel.name, channel.id)
+          if (store.channel(name)) return store.channel(name)
+          cursor = page.response_metadata?.next_cursor
+          if (!cursor) return undefined
+        }
+      }
+      const found = (await scan("users.conversations", {})) ?? (await scan("conversations.list", {}))
+      if (!found) throw new Error(`No Slack channel named ${target} that the Factory app can see. Give the channel id, or invite the app if the channel is private.`)
+      return found
+    },
+  }
+}
+
+const THREAD_LINK = /\/archives\/([A-Z0-9]+)\/p(\d{10})(\d{6})/
+
+export const tools = (config, store, slack) => {
+  const persona = (input) => {
+    const name = String(input.persona ?? "").trim()
+    if (!/^[\p{L}\p{N}][\p{L}\p{N} _.-]{0,39}$/u.test(name)) throw new Error("persona must be a name of 1 to 40 letters, digits, spaces, dots, dashes or underscores")
+    return name
+  }
+  const owned = (input) => {
+    const name = persona(input)
+    const session = String(input.session ?? "")
+    if (!session) throw new Error("session is required: the id of the Factory session that is this bot")
+    store.claim(name, session, config.leaseSeconds)
+    return name
+  }
+  return {
+    slack_listen: {
+      description:
+        "Make a bot (persona) listen to Slack. Give channels (names or ids), threads (message links or channel:ts), and dms: true for direct messages to the app. Claims the persona name for this session; a name another running session holds is refused. Call again later to add more.",
+      schema: {
+        type: "object",
+        required: ["persona", "session"],
+        properties: {
+          persona: { type: "string" },
+          session: { type: "string" },
+          channels: { type: "array", items: { type: "string" } },
+          threads: { type: "array", items: { type: "string" } },
+          dms: { type: "boolean" },
+        },
+      },
+      run: async (input) => {
+        const name = owned(input)
+        for (const target of input.channels ?? []) {
+          const channel = await slack.channelId(target)
+          if (channel.startsWith("C")) await slack.call("conversations.join", { channel }).catch(() => undefined)
+          store.listen(name, channel, "")
+        }
+        for (const target of input.threads ?? []) {
+          const link = target.match(THREAD_LINK)
+          const plain = target.match(/^([A-Z0-9]+):(\d+\.\d+)$/)
+          if (!link && !plain) throw new Error(`${target} is not a Slack message link or <channel id>:<thread ts>`)
+          const channel = link ? link[1] : plain[1]
+          if (channel.startsWith("C")) await slack.call("conversations.join", { channel }).catch(() => undefined)
+          store.listen(name, channel, link ? `${link[2]}.${link[3]}` : plain[2])
+        }
+        if (input.dms) store.listen(name, "im", "")
+        return { persona: name, cursor: store.cursor(), listening: await describe(name) }
+      },
+    },
+    slack_unlisten: {
+      description: "Stop a bot listening to a channel, a thread or direct messages. With all: true the bot stops everything and its name is freed.",
+      schema: {
+        type: "object",
+        required: ["persona", "session"],
+        properties: { persona: { type: "string" }, session: { type: "string" }, channel: { type: "string" }, thread: { type: "string" }, dms: { type: "boolean" }, all: { type: "boolean" } },
+      },
+      run: async (input) => {
+        const name = owned(input)
+        if (input.all) return store.release(name), { persona: name, listening: [] }
+        if (input.dms) store.unlisten(name, "im", "")
+        if (input.thread) {
+          const link = input.thread.match(THREAD_LINK)
+          const plain = input.thread.match(/^([A-Z0-9]+):(\d+\.\d+)$/)
+          if (link) store.unlisten(name, link[1], `${link[2]}.${link[3]}`)
+          else if (plain) store.unlisten(name, plain[1], plain[2])
+        }
+        if (input.channel) store.unlisten(name, await slack.channelId(input.channel), "")
+        return { persona: name, listening: await describe(name) }
+      },
+    },
+    slack_poll: {
+      description: "New Slack events for a bot since a cursor. Also tells the server the bot is still running. Used by the watch job, not by the agent.",
+      schema: { type: "object", required: ["persona", "session"], properties: { persona: { type: "string" }, session: { type: "string" }, cursor: { type: "integer" } } },
+      run: async (input) => {
+        const name = owned(input)
+        if (input.cursor === undefined || input.cursor === null) return { cursor: store.cursor(), events: [] }
+        const events = store.events(name, input.cursor)
+        return { cursor: events.at(-1)?.id ?? input.cursor, events: events.map((event) => event.payload) }
+      },
+    },
+    slack_post: {
+      description: "Post a message as a bot (persona). Give thread_ts to reply in a thread; replying to a channel message starts its thread. text is Slack mrkdwn: *bold*, _italic_, `code`, <https://url|label>.",
+      schema: {
+        type: "object",
+        required: ["persona", "channel", "text"],
+        properties: { persona: { type: "string" }, channel: { type: "string" }, text: { type: "string" }, thread_ts: { type: "string" }, icon_emoji: { type: "string" } },
+      },
+      run: async (input) => {
+        const name = persona(input)
+        const channel = await slack.channelId(input.channel)
+        const sent = await slack.call("chat.postMessage", {
+          channel,
+          text: String(input.text).slice(0, 39000),
+          thread_ts: input.thread_ts || undefined,
+          username: name,
+          icon_emoji: input.icon_emoji || undefined,
+          unfurl_links: false,
+        })
+        // The first bot to post in a thread owns it: later replies there go to that bot.
+        store.own(channel, input.thread_ts || sent.ts, name)
+        return { channel, ts: sent.ts, thread_ts: input.thread_ts || sent.ts }
+      },
+    },
+    slack_history: {
+      description: "Recent messages of a channel, or of one thread when thread_ts is given, oldest first.",
+      schema: { type: "object", required: ["channel"], properties: { channel: { type: "string" }, thread_ts: { type: "string" }, limit: { type: "integer" } } },
+      run: async (input) => {
+        const channel = await slack.channelId(input.channel)
+        const limit = Math.min(Number(input.limit ?? 30), 200)
+        const result = input.thread_ts
+          ? await slack.call("conversations.replies", { channel, ts: input.thread_ts, limit })
+          : await slack.call("conversations.history", { channel, limit })
+        const messages = [...result.messages].sort((a, b) => Number(a.ts) - Number(b.ts))
+        return {
+          channel,
+          messages: await Promise.all(
+            messages.map(async (message) => ({
+              ts: message.ts,
+              thread_ts: message.thread_ts,
+              from: message.bot_id ? `${message.username ?? (message.user ? await slack.userName(message.user) : "a bot")} (bot)` : await slack.userName(message.user),
+              user: message.user,
+              text: message.text,
+            })),
+          ),
+        }
+      },
+    },
+    slack_bots: {
+      description: "The bots this server knows: name, whether each is running, and what it listens to.",
+      schema: { type: "object", properties: {} },
+      run: async () => ({
+        bots: await Promise.all(store.personas(config.leaseSeconds).map(async (bot) => ({ persona: bot.name, running: bot.live, listening: await describe(bot.name) }))),
+      }),
+    },
+  }
+
+  async function describe(name) {
+    return Promise.all(
+      store.listening(name).map(async (item) =>
+        item.channel === "im" ? "direct messages" : `${await slack.channelName(item.channel)} (${item.channel})${item.thread ? ` thread ${item.thread}` : ""}`,
+      ),
+    )
+  }
+}
+
+// One Slack event in, zero or more queued bot events out.
+export const ingest = async (config, store, slack, event) => {
+  if (event.type !== "message" && event.type !== "app_mention") return
+  if (event.subtype && !["thread_broadcast", "file_share", "bot_message"].includes(event.subtype)) return
+  // Slack sends a mention in a channel twice: as a message and as an app_mention. The message is the one handled.
+  if (event.type === "app_mention" && event.channel_type !== undefined) return
+  const author = event.bot_id ?? event.user
+  const fromBot = Boolean(event.bot_id) || event.subtype === "bot_message"
+  const asPerson = [event.bot_id, event.user].some((id) => id && config.people.includes(id)) && (config.peopleChannels.length === 0 || config.peopleChannels.includes(event.channel))
+  if (fromBot && !asPerson) return
+  if (!store.first(event.channel, event.ts)) return
+  const im = event.channel_type === "im"
+  const thread = event.thread_ts && event.thread_ts !== event.ts ? event.thread_ts : ""
+  const decision = route({
+    text: event.text ?? "",
+    listeners: store.listeners(im ? "im" : event.channel, thread, config.leaseSeconds),
+    owner: thread ? store.owner(event.channel, thread) : undefined,
+  })
+  if (decision.to.length === 0) return
+  const [who, where] = await Promise.all([slack.userName(event.user), slack.channelName(event.channel)])
+  for (const name of decision.to)
+    store.queue(name, {
+      persona: name,
+      reason: decision.reason,
+      others: decision.others.filter((other) => other !== name),
+      channel: event.channel,
+      where,
+      ts: event.ts,
+      thread_ts: event.thread_ts ?? event.ts,
+      in_thread: Boolean(thread),
+      user: author,
+      from: who,
+      text: (event.text ?? "").slice(0, 8000),
+    })
+}
+
+export const socket = (config, store, slack, log = console.log) => {
+  let stopped = false
+  const connect = async () => {
+    if (stopped) return
+    try {
+      const { url } = await slack.call("apps.connections.open", {}, config.appToken)
+      const ws = new WebSocket(url)
+      ws.addEventListener("message", (message) => {
+        const envelope = JSON.parse(message.data)
+        if (envelope.envelope_id) ws.send(JSON.stringify({ envelope_id: envelope.envelope_id }))
+        if (envelope.type === "hello") log("slack: socket connected")
+        if (envelope.type === "disconnect") ws.close()
+        if (envelope.type === "events_api")
+          ingest(config, store, slack, envelope.payload.event).catch((error) => log(`slack: could not handle an event: ${error.message}`))
+      })
+      ws.addEventListener("close", () => setTimeout(connect, 1000))
+      ws.addEventListener("error", () => undefined)
+    } catch (error) {
+      log(`slack: could not open the socket: ${error.message}`)
+      setTimeout(connect, 5000)
+    }
+  }
+  void connect()
+  return () => (stopped = true)
+}
+
+// MCP over HTTP, without sessions: every request is answered with one JSON body.
+export const handler = (config, catalog) => async (request, response) => {
+  const send = (status, body) => {
+    response.writeHead(status, { "Content-Type": "application/json" })
+    response.end(body === undefined ? "" : JSON.stringify(body))
+  }
+  if (request.url === "/healthz") return send(200, { ok: true })
+  const given = Buffer.from((request.headers.authorization ?? "").replace(/^Bearer /i, ""))
+  const expected = Buffer.from(config.bearer)
+  if (given.length !== expected.length || !timingSafeEqual(given, expected)) return send(401, { error: "unauthorized" })
+  if (request.method !== "POST") return send(405, { error: "POST only" })
+  let raw = ""
+  for await (const chunk of request) raw += chunk
+  let message
+  try {
+    message = JSON.parse(raw)
+  } catch {
+    return send(400, { jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } })
+  }
+  const answer = async (call) => {
+    const reply = (result) => ({ jsonrpc: "2.0", id: call.id, result })
+    if (call.method === "initialize")
+      return reply({
+        protocolVersion: call.params?.protocolVersion ?? "2025-03-26",
+        capabilities: { tools: {} },
+        serverInfo: { name: "factory-slack", version: "0.1.0" },
+      })
+    if (call.method === "ping") return reply({})
+    if (call.method === "tools/list")
+      return reply({ tools: Object.entries(catalog).map(([name, tool]) => ({ name, description: tool.description, inputSchema: tool.schema })) })
+    if (call.method === "tools/call") {
+      const tool = catalog[call.params?.name]
+      if (!tool) return { jsonrpc: "2.0", id: call.id, error: { code: -32602, message: `Unknown tool ${call.params?.name}` } }
+      try {
+        return reply({ content: [{ type: "text", text: JSON.stringify(await tool.run(call.params.arguments ?? {})) }] })
+      } catch (error) {
+        return reply({ content: [{ type: "text", text: error.message }], isError: true })
+      }
+    }
+    if (call.id === undefined) return undefined
+    return { jsonrpc: "2.0", id: call.id, error: { code: -32601, message: `Method not found: ${call.method}` } }
+  }
+  const answers = (await Promise.all((Array.isArray(message) ? message : [message]).map(answer))).filter(Boolean)
+  if (answers.length === 0) return send(202)
+  send(200, Array.isArray(message) ? answers : answers[0])
+}
+
+if (import.meta.main) {
+  const config = settings()
+  for (const [name, value] of [["SLACK_BOT_TOKEN", config.botToken], ["SLACK_APP_TOKEN", config.appToken], ["MCP_BEARER_TOKEN", config.bearer]])
+    if (!value) throw new Error(`${name} is not set`)
+  const store = open(config.database)
+  const slack = slackClient(config, store)
+  socket(config, store, slack)
+  setInterval(() => store.prune(), 3600_000).unref()
+  http.createServer(handler(config, tools(config, store, slack))).listen(config.port, () => console.log(`slack: MCP on :${config.port}/mcp`))
+}

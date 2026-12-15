@@ -1,0 +1,111 @@
+# The Factory Slack server in its own namespace. One replica, because it holds the Socket Mode connection and a
+# small SQLite file. Only the LiteLLM gateway's pods may reach it; set the namespace and pod labels of your gateway
+# in the NetworkPolicy below. Create the secret first:
+#
+#   kubectl create namespace factory-slack
+#   kubectl -n factory-slack create secret generic factory-slack \
+#     --from-literal=SLACK_BOT_TOKEN=<xoxb token> --from-literal=SLACK_APP_TOKEN=<xapp token> \
+#     --from-literal=MCP_BEARER_TOKEN=<a long random string>
+#
+# Then register http://factory-slack.factory-slack.svc.cluster.local:8080/mcp in LiteLLM with that bearer token.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: factory-slack
+  namespace: factory-slack
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: factory-slack
+  namespace: factory-slack
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: factory-slack
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: factory-slack
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        fsGroup: 1000
+      containers:
+        - name: server
+          image: ghcr.io/berriai/litellm-factory-slack:latest # build from this folder and push to your registry
+          envFrom:
+            - secretRef:
+                name: factory-slack
+          ports:
+            - containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            periodSeconds: 30
+          resources:
+            requests:
+              cpu: 50m
+              memory: 96Mi
+            limits:
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: factory-slack
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: factory-slack
+  namespace: factory-slack
+spec:
+  selector:
+    app.kubernetes.io/name: factory-slack
+  ports:
+    - port: 8080
+      targetPort: 8080
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: factory-slack
+  namespace: factory-slack
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: factory-slack
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: litellm
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: litellm
+      ports:
+        - port: 8080

@@ -1,11 +1,9 @@
 ## Watching for events
 
-When the developer asks you to watch something and react to it (new comments on a pull request, messages in a chat
-channel), use the `watch` command. It starts a background job that polls and wakes you with a message for each new
+When the developer asks you to watch something and react to it (for example new comments on a pull request), use the `watch` command. It starts a background job that polls and wakes you with a message for each new
 event, so you do not wait or poll yourself.
 
     watch github-pr BerriAI/litellm#123
-    watch slack-channel engineering --as Alice
 
 - After you start a watch, tell the developer what is being watched and end your turn. Each event arrives as a message
   that starts with `[factory notify] watch <name>:`. Handle it, then end your turn again.

@@ -1,13 +1,13 @@
 # LiteLLM Factory add-ons
 
-The add-ons LiteLLM supports for [Factory](https://github.com/BerriAI/litellm-factory-experiment) sessions: memory, skills and watch. Factory has none of these built in. It runs a setup script in every session, and this repository is what that script installs. Everything here uses only the contract in Factory's `docs/addons.md`, so it also serves as an example for writing your own.
+The add-ons LiteLLM supports for [Factory](https://github.com/BerriAI/litellm-factory-experiment) sessions: memory, skills, watch and Slack bots. Factory has none of these built in. It runs a setup script in every session, and this repository is what that script installs. Everything here uses only the contract in Factory's `docs/addons.md`, so it also serves as an example for writing your own.
 
 ## Install
 
-Put these lines in a Factory setup script (Session setup in the Factory page has an "Insert add-ons" button that does it), at the organization level, the personal level or both:
+Put these lines in a Factory setup script (the Setup scripts section of the Harnesses panel in the Factory page has an "Insert add-ons" button that does it), at the organization level, the personal level or both:
 
 ```sh
-# LiteLLM Factory add-ons: memory, skills, watch
+# LiteLLM Factory add-ons: memory, skills, watch, slack
 curl -fsSL https://raw.githubusercontent.com/BerriAI/litellm-factory-addons/main/install.sh | bash
 ```
 
@@ -36,9 +36,6 @@ Private repositories are cloned with the GitHub credential the developer saved u
 
 ```sh
 watch github-pr BerriAI/litellm#123
-watch slack-channel engineering --as Alice
-watch slack-thread <message link>
-watch slack-dms --as Alice
 watch list
 watch stop <name>
 ```
@@ -53,4 +50,10 @@ Event text is written by other people and reaches an agent that can run commands
 
 `github-pr` uses the developer's `gh` credential and reports new comments, review comments and reviews, and the merge or close.
 
-The Slack sources are experimental and have not been run against a real workspace. They hold no Slack token: they call a Slack MCP server through the LiteLLM gateway with the session's key, so an admin adds a Slack server with a bot token in the LiteLLM dashboard once and gives keys access to it. The agent answers through the same server's tools. The server id and tool names default to those of the reference Slack server and can be changed in `~/.factory/watch/slack.json` (see `watch/lib/slack`). `slack-dms` needs a server with a tool that lists the bot's direct-message conversations.
+`slack-bot` is the source behind Slack bots; `slack-bot start` starts it, see below.
+
+## Slack bots
+
+A developer tells a session "create a Slack bot named Alice that listens to #eng-requests and starts a child session per feature request", and that session becomes Alice: it answers in Slack under that name, starts a child for each request, and reports each result in the request's thread. "Also have Alice listen to #platform" adds a channel later. The agent does this with the `slack-bot` command (`slack-bot --help`), and its rules are in `slack/instructions.md`.
+
+This needs the Factory Slack server in `slack/server`, which an admin deploys once and registers in LiteLLM. [slack/README.md](slack/README.md) has the setup, how bots decide who answers, and the limits to know about.

@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Slack messages for this session's bot, from the Factory Slack server through the LiteLLM gateway. The server
+# receives Slack's events and decides which bot hears each one; this only collects them. See ../../slack.
+set -euo pipefail
+exec slack-bot poll "${WATCH_CURSOR:-}"

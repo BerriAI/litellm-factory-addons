@@ -1,0 +1,111 @@
+import { test } from "node:test"
+import assert from "node:assert/strict"
+import http from "node:http"
+import { route } from "./route.mjs"
+import { open } from "./store.mjs"
+import { handler, ingest, tools } from "./server.mjs"
+
+const listener = (name, extra = {}) => ({ name, thread: "", live: true, since: 1, ...extra })
+
+test("a lone bot hears everything", () => {
+  assert.deepEqual(route({ text: "can someone fix the build", listeners: [listener("Alice")] }), { to: ["Alice"], reason: "only", others: ["Alice"] })
+})
+
+test("with several bots, a named bot hears the message and the others do not", () => {
+  const decision = route({ text: "bob, take this one", listeners: [listener("Alice"), listener("Bob", { since: 2 })] })
+  assert.deepEqual(decision.to, ["Bob"])
+  assert.equal(decision.reason, "named")
+})
+
+test("a name inside another word does not count", () => {
+  assert.equal(route({ text: "the malice of it", listeners: [listener("Alice"), listener("Bob", { since: 2 })] }).reason, "hint")
+})
+
+test("with several bots and no name, only the longest listener is asked to offer the choice", () => {
+  const decision = route({ text: "fix the build", listeners: [listener("Bob", { since: 5 }), listener("Alice", { since: 2 })] })
+  assert.deepEqual(decision, { to: ["Alice"], reason: "hint", others: ["Bob", "Alice"] })
+})
+
+test("a reply in a thread goes to the bot that owns it", () => {
+  const decision = route({ text: "yes please", listeners: [listener("Alice"), listener("Bob", { since: 2 })], owner: "Bob" })
+  assert.deepEqual(decision.to, ["Bob"])
+  assert.equal(decision.reason, "thread")
+})
+
+test("a bot that stopped polling does not count as present", () => {
+  const decision = route({ text: "fix the build", listeners: [listener("Alice"), listener("Bob", { live: false })] })
+  assert.deepEqual(decision, { to: ["Alice"], reason: "only", others: ["Alice"] })
+})
+
+test("nobody listening means nobody hears", () => {
+  assert.deepEqual(route({ text: "hello", listeners: [] }).to, [])
+})
+
+const rig = () => {
+  const store = open(":memory:")
+  const posted = []
+  const slack = {
+    call: async (method, body) => (method === "chat.postMessage" ? (posted.push(body), { ts: `${1000 + posted.length}.000100` }) : {}),
+    userName: async (id) => `name-of-${id}`,
+    channelName: async (id) => `#chan-${id}`,
+    channelId: async (target) => target,
+  }
+  const config = { leaseSeconds: 60, people: ["BTEST"], peopleChannels: ["C0000001"], bearer: "token" }
+  return { store, slack, config, posted, catalog: tools(config, store, slack) }
+}
+
+test("listen, hear, post and follow the thread", async () => {
+  const { store, slack, config, posted, catalog } = rig()
+  const started = await catalog.slack_listen.run({ persona: "Alice", session: "s1", channels: ["C0000001"] })
+  await ingest(config, store, slack, { type: "message", channel: "C0000001", channel_type: "channel", user: "U1", ts: "1.1", text: "please fix the build" })
+  const first = await catalog.slack_poll.run({ persona: "Alice", session: "s1", cursor: started.cursor })
+  assert.equal(first.events.length, 1)
+  assert.equal(first.events[0].reason, "only")
+  assert.equal(first.events[0].from, "name-of-U1")
+  await catalog.slack_post.run({ persona: "Alice", channel: "C0000001", text: "on it", thread_ts: "1.1" })
+  assert.equal(posted[0].username, "Alice")
+  // A second bot joins; a reply in Alice's thread still goes to Alice only.
+  await catalog.slack_listen.run({ persona: "Bob", session: "s2", channels: ["C0000001"] })
+  await ingest(config, store, slack, { type: "message", channel: "C0000001", channel_type: "channel", user: "U1", ts: "1.2", thread_ts: "1.1", text: "thanks, also bump the version" })
+  const second = await catalog.slack_poll.run({ persona: "Alice", session: "s1", cursor: first.cursor })
+  assert.equal(second.events[0].reason, "thread")
+  assert.deepEqual(second.events[0].others, ["Bob"])
+  assert.equal((await catalog.slack_poll.run({ persona: "Bob", session: "s2", cursor: 0 })).events.length, 0)
+})
+
+test("messages from bots are ignored, except test bots in test channels, and a redelivery is handled once", async () => {
+  const { store, slack, config, catalog } = rig()
+  await catalog.slack_listen.run({ persona: "Alice", session: "s1", channels: ["C0000001", "C0000002"] })
+  const message = (extra) => ({ type: "message", channel: "C0000001", channel_type: "channel", text: "hi", ...extra })
+  await ingest(config, store, slack, message({ bot_id: "BOTHER", ts: "2.1" }))
+  await ingest(config, store, slack, message({ bot_id: "BTEST", ts: "2.2" }))
+  await ingest(config, store, slack, message({ bot_id: "BTEST", ts: "2.2" }))
+  await ingest(config, store, slack, message({ bot_id: "BTEST", ts: "2.3", channel: "C0000002" }))
+  await ingest(config, store, slack, message({ user: "U1", ts: "2.4", subtype: "channel_join" }))
+  assert.deepEqual((await catalog.slack_poll.run({ persona: "Alice", session: "s1", cursor: 0 })).events.map((event) => event.ts), ["2.2"])
+})
+
+test("a name held by a running session is refused to another", async () => {
+  const { catalog } = rig()
+  await catalog.slack_listen.run({ persona: "Alice", session: "s1", channels: [] })
+  await assert.rejects(catalog.slack_listen.run({ persona: "alice", session: "s2", channels: [] }), /in use/)
+  await catalog.slack_unlisten.run({ persona: "Alice", session: "s1", all: true })
+  await catalog.slack_listen.run({ persona: "alice", session: "s2", channels: [] })
+})
+
+test("MCP over HTTP: bearer token, tool list and a tool call", async () => {
+  const { config, catalog } = rig()
+  const server = http.createServer(handler(config, catalog)).listen(0)
+  const url = `http://127.0.0.1:${server.address().port}/mcp`
+  const rpc = (body, token = "token") =>
+    fetch(url, { method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" }, body: JSON.stringify(body) })
+  assert.equal((await rpc({ jsonrpc: "2.0", id: 1, method: "tools/list" }, "wrong")).status, 401)
+  assert.equal((await rpc({ jsonrpc: "2.0", method: "notifications/initialized" })).status, 202)
+  const listed = await (await rpc({ jsonrpc: "2.0", id: 1, method: "tools/list" })).json()
+  assert.ok(listed.result.tools.some((tool) => tool.name === "slack_post"))
+  const called = await (await rpc({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "slack_bots", arguments: {} } })).json()
+  assert.deepEqual(JSON.parse(called.result.content[0].text), { bots: [] })
+  const failed = await (await rpc({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "slack_listen", arguments: { persona: "!" } } })).json()
+  assert.equal(failed.result.isError, true)
+  server.close()
+})

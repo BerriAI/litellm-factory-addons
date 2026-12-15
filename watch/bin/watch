@@ -15,17 +15,12 @@ watch: wake this session's agent when something happens elsewhere
 Sources
   github-pr <owner/repo#number | pull request URL>
         New comments, review comments and reviews on a pull request, and its merge or close.
-  slack-channel <channel id or name>  New messages in a channel the bot is in.
-  slack-thread <message link | channel:thread_ts>
-        New replies in one thread.
-  slack-dms                           New direct messages to the bot.
-        The Slack sources read Slack through a Slack server in LiteLLM's MCP gateway; see the add-ons README.
+  For Slack, use the `slack-bot` command; it starts its own watch.
 
 Options
-  --every <seconds>     How often to check (default 30; 15 for a Slack channel or thread, 60 for Slack DMs).
-  --only-from <a,b>     React only to these authors (GitHub logins or Slack user ids).
+  --every <seconds>     How often to check (default 30).
+  --only-from <a,b>     React only to these authors (GitHub logins).
   --ignore <a,b>        Never react to these authors. Your own GitHub login is always ignored.
-  --as <name>           Slack: the name the bot answers under. Passed to you with each event.
   --name <name>         The watch's name (default: made from the source and target).
 TEXT
 }
@@ -68,9 +63,8 @@ while [ $# -gt 0 ]; do
     *) [ -z "$target" ] || fail "one target at a time"; target="$1"; shift ;;
   esac
 done
-[ -n "$target" ] || [ "$source_name" = slack-dms ] || fail "what should be watched? Run watch --help."
-case "$source_name" in slack-dms) default=60 ;; slack-*) default=15 ;; *) default=30 ;; esac
-every="${every:-$default}"
+[ -n "$target" ] || fail "what should be watched? Run watch --help."
+every="${every:-30}"
 case "$every" in '' | *[!0-9]*) fail "--every takes a number of seconds" ;; esac
 [ "$every" -ge 5 ] || fail "--every must be at least 5 seconds"
 slug="$(printf '%s' "$target" | tr '[:upper:]' '[:lower:]' | sed -E 's#https?://[^/]+/##; s/[^a-z0-9]+/-/g; s/^-+|-+$//g' | cut -c1-24 | sed -E 's/-+$//')"

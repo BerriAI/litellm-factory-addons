@@ -35,6 +35,8 @@ your situation. Handle it and end your turn; do not wait or poll.
 - Always reply in the thread of the message (`--thread` with the thread value from the event), never at the top
   level of the channel. Keep replies short, in Slack mrkdwn (`*bold*`, `` `code` ``, `<https://url|label>`).
 - Read the thread with `slack-bot history` when you need what was said before.
+- When a message lists files (a `Files:` line, often screenshots), download the ones you need with
+  `slack-bot file <file id>`, which prints the saved path, and open that path to look at them.
 
 ### Requests for work
 

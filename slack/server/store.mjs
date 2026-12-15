@@ -11,6 +11,7 @@ export const open = (file) => {
     CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY AUTOINCREMENT, persona TEXT NOT NULL, payload TEXT NOT NULL, at INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS channels (name TEXT PRIMARY KEY, id TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS seen (channel TEXT NOT NULL, ts TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (channel, ts));
+    CREATE TABLE IF NOT EXISTS files (id TEXT PRIMARY KEY, channel TEXT NOT NULL, at INTEGER NOT NULL);
   `)
   const now = () => Math.floor(Date.now() / 1000)
   const key = (name) => name.toLowerCase()
@@ -48,11 +49,17 @@ export const open = (file) => {
     events: (name, cursor) =>
       all("SELECT id, payload FROM events WHERE persona = ? AND id > ? ORDER BY id LIMIT 50", key(name), cursor).map((row) => ({ id: row.id, payload: JSON.parse(row.payload) })),
     cursor: () => get("SELECT COALESCE(MAX(id), 0) AS id FROM events").id,
+    // Whether any bot listens to a whole channel ("im" for direct messages), not just to a thread in it.
+    heard: (channel) => Boolean(get("SELECT 1 AS yes FROM listens WHERE channel = ? AND thread = '' LIMIT 1", channel)),
+    // Files posted in messages that some bot heard.
+    file: (id, channel) => run("INSERT INTO files (id, channel, at) VALUES (?, ?, ?) ON CONFLICT (id) DO UPDATE SET at = excluded.at", id, channel, now()),
+    fileSeen: (id) => Boolean(get("SELECT 1 AS yes FROM files WHERE id = ?", id)),
     remember: (name, id) => run("INSERT INTO channels (name, id) VALUES (?, ?) ON CONFLICT (name) DO UPDATE SET id = excluded.id", name, id),
     channel: (name) => get("SELECT id FROM channels WHERE name = ?", name)?.id,
     prune: () => {
       run("DELETE FROM events WHERE at < ?", now() - 7 * 86400)
       run("DELETE FROM seen WHERE at < ?", now() - 86400)
+      run("DELETE FROM files WHERE at < ?", now() - 30 * 86400)
     },
   }
 }

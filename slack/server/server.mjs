@@ -23,7 +23,16 @@ export const settings = () => ({
   // Bots ignore other bots. Messages from these bot or user ids are treated as written by people, for testing.
   people: list(env("SLACK_TREAT_AS_PEOPLE")),
   peopleChannels: list(env("SLACK_TREAT_AS_PEOPLE_CHANNELS")),
+  // The largest file slack_file downloads.
+  fileMaxBytes: Number(env("SLACK_FILE_MAX_BYTES", String(10 * 1024 * 1024))),
 })
+
+// The metadata bots get for files attached to a message.
+const fileList = (files) =>
+  (files ?? []).filter((file) => file?.id).map((file) => ({ id: file.id, name: file.name ?? file.title ?? "", mimetype: file.mimetype ?? "", size: file.size ?? 0 }))
+
+const MISSING_SCOPE = "the Slack app lacks the files:read scope. Add it to the app, reinstall the app to the workspace and try again."
+
 
 export const slackClient = (config, store) => {
   const call = async (method, body, token = config.botToken) => {
@@ -47,6 +56,7 @@ export const slackClient = (config, store) => {
   const channels = new Map()
   return {
     call,
+    download: (url) => fetch(url, { headers: { Authorization: `Bearer ${config.botToken}` } }),
     userName: async (id) => {
       if (!id) return "unknown"
       if (!users.has(id))
@@ -203,9 +213,49 @@ export const tools = (config, store, slack) => {
               from: message.bot_id ? `${message.username ?? (message.user ? await slack.userName(message.user) : "a bot")} (bot)` : await slack.userName(message.user),
               user: message.user,
               text: message.text,
+              files: fileList(message.files),
             })),
           ),
         }
+      },
+    },
+    slack_file: {
+      description:
+        "Download one file posted in Slack, by its file id (as listed with a message). Only files shared in a channel, thread or direct message that a bot listens to. Returns name, mimetype, size and the content base64-encoded.",
+      schema: { type: "object", required: ["file"], properties: { file: { type: "string" } } },
+      run: async (input) => {
+        const id = String(input.file ?? "").trim()
+        if (!/^F[A-Z0-9]{6,}$/.test(id)) throw new Error("file must be a Slack file id such as F0123ABCDEF")
+        const info = await slack.call("files.info", { file: id, count: 1 }).catch((error) => {
+          throw new Error(/missing_scope|no_permission/.test(error.message) ? `Cannot read file ${id}: ${MISSING_SCOPE}` : error.message)
+        })
+        const file = info.file
+        const shared = [...(file.channels ?? []), ...(file.groups ?? []), ...Object.keys(file.shares?.public ?? {}), ...Object.keys(file.shares?.private ?? {})]
+        const inIm = (file.ims ?? []).length > 0 || shared.some((channel) => channel.startsWith("D"))
+        const allowed = store.fileSeen(id) || shared.some((channel) => store.heard(channel)) || (inIm && store.heard("im"))
+        if (!allowed) throw new Error(`File ${id} was not shared in a channel, thread or direct message that a Factory bot listens to, so it is not available.`)
+        const limit = config.fileMaxBytes
+        const tooLarge = (size) => new Error(`File ${id} (${file.name}) is ${sizeText(size)}, larger than the ${sizeText(limit)} limit set by SLACK_FILE_MAX_BYTES.`)
+        if (file.size > limit) throw tooLarge(file.size)
+        const url = file.url_private_download ?? file.url_private
+        if (!url) throw new Error(`File ${id} (${file.name}) has no downloadable content in Slack.`)
+        const response = await slack.download(url)
+        if (!response.ok) throw new Error(`Slack answered ${response.status} when downloading file ${id}.`)
+        const declared = Number(response.headers.get("content-length") ?? 0)
+        if (declared > limit) throw tooLarge(declared)
+        const chunks = []
+        let size = 0
+        for await (const chunk of response.body ?? []) {
+          size += chunk.length
+          // Leaving the loop cancels the rest of the download.
+          if (size > limit) throw tooLarge(size)
+          chunks.push(chunk)
+        }
+        const content = Buffer.concat(chunks)
+        // Without files:read Slack answers the download with its HTML sign-in page instead of the file.
+        const html = /text\/html/i.test(response.headers.get("content-type") ?? "") || /^\s*<(!doctype html|html)/i.test(content.subarray(0, 64).toString("utf8"))
+        if (html && !/html/i.test(file.mimetype ?? "")) throw new Error(`Cannot download file ${id}: Slack returned a sign-in page instead of the file, so ${MISSING_SCOPE}`)
+        return { id, name: file.name, mimetype: file.mimetype, size: content.length, content_base64: content.toString("base64") }
       },
     },
     slack_bots: {
@@ -226,6 +276,8 @@ export const tools = (config, store, slack) => {
   }
 }
 
+const sizeText = (bytes) => (bytes < 1024 ? `${bytes} B` : bytes < 1024 * 1024 ? `${Math.round(bytes / 1024)} KB` : `${(bytes / 1024 / 1024).toFixed(1)} MB`)
+
 // One Slack event in, zero or more queued bot events out.
 export const ingest = async (config, store, slack, event) => {
   if (event.type !== "message" && event.type !== "app_mention") return
@@ -245,6 +297,8 @@ export const ingest = async (config, store, slack, event) => {
     owner: thread ? store.owner(event.channel, thread) : undefined,
   })
   if (decision.to.length === 0) return
+  const files = fileList(event.files)
+  for (const file of files) store.file(file.id, event.channel)
   const [who, where] = await Promise.all([slack.userName(event.user), slack.channelName(event.channel)])
   for (const name of decision.to)
     store.queue(name, {
@@ -259,6 +313,7 @@ export const ingest = async (config, store, slack, event) => {
       user: author,
       from: who,
       text: (event.text ?? "").slice(0, 8000),
+      files,
     })
 }
 
@@ -313,7 +368,7 @@ export const handler = (config, catalog) => async (request, response) => {
       return reply({
         protocolVersion: call.params?.protocolVersion ?? "2025-03-26",
         capabilities: { tools: {} },
-        serverInfo: { name: "factory-slack", version: "0.1.0" },
+        serverInfo: { name: "factory-slack", version: "0.2.0" },
       })
     if (call.method === "ping") return reply({})
     if (call.method === "tools/list")

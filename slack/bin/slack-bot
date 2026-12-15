@@ -17,6 +17,9 @@ slack-bot: make this session a bot in Slack
                                        Post as this bot. Text is Slack mrkdwn; `-` reads it from stdin.
   slack-bot history <channel> [--thread <ts>] [--limit <n>]
                                        Recent messages of a channel or of one thread, oldest first.
+  slack-bot file <file id> [--out <path>]
+                                       Download a file listed with a message and print where it was saved
+                                       (by default under ~/.factory/slack-bot/files/).
   slack-bot stop                       Stop being a bot and free the name.
 
 A target is a channel (name, #name or id), a thread (a Slack message link or <channel id>:<ts>), or `dms` for
@@ -54,6 +57,9 @@ targets() {
     --argjson channels "$(printf '%s\n' "${channels[@]}" | jq -R 'select(length > 0)' | jq -s .)" \
     --argjson threads "$(printf '%s\n' "${threads[@]}" | jq -R 'select(length > 0)' | jq -s .)"
 }
+# Formats the files listed with a message: "Files: F0123 image.png (image/png, 75 KB)".
+filesjq='def size: if . < 1024 then "\(.) B" elif . < 1048576 then "\(. / 1024 | round) KB" else "\((. / 104857.6 | round) / 10) MB" end;
+def files: [(.files // [])[] | "\(.id) \(.name) (\(.mimetype), \(.size | size))"] | if length == 0 then "" else "Files: " + join(", ") end;'
 listening() { jq -r '"\(.persona) listens to: \(if (.listening | length) == 0 then "nothing yet" else (.listening | join(", ")) end)"'; }
 
 case "${1:-}" in
@@ -122,7 +128,21 @@ TEXT
     done
     call slack_history "$(jq -n --arg channel "$channel" --arg thread "$thread" --argjson limit "$limit" \
       '{channel: $channel, limit: $limit} + (if $thread == "" then {} else {thread_ts: $thread} end)')" \
-      | jq -r '.messages[] | "[ts \(.ts)\(if .thread_ts and .thread_ts != .ts then ", thread \(.thread_ts)" else "" end)] \(.from)\(if .user then " <@\(.user)>" else "" end): \(.text)"'
+      | jq -r "$filesjq"' .messages[] | "[ts \(.ts)\(if .thread_ts and .thread_ts != .ts then ", thread \(.thread_ts)" else "" end)] \(.from)\(if .user then " <@\(.user)>" else "" end): \(.text)\(files | if . == "" then "" else "\n  " + . end)"'
+    ;;
+  file)
+    shift; id="${1:?usage: slack-bot file <file id> [--out <path>]}"; shift
+    out=""
+    while [ $# -gt 0 ]; do
+      case "$1" in --out) out="${2:?}"; shift 2 ;; *) fail "unknown option $1" ;; esac
+    done
+    result="$(call slack_file "$(jq -n --arg file "$id" '{file: $file}')")"
+    if [ -z "$out" ]; then
+      out="$state/files/$id-$(printf '%s' "$result" | jq -j '.name // "file"' | tr -c 'A-Za-z0-9._-' '_')"
+    fi
+    mkdir -p "$(dirname "$out")"
+    printf '%s' "$result" | jq -j .content_base64 | base64 -d > "$out"
+    echo "$out"
     ;;
   stop)
     bot="$(name)"
@@ -134,7 +154,7 @@ TEXT
   # Used by the watch source: new events after a position, as the watch loop's JSON.
   poll)
     cursor="${2:-}"
-    call slack_poll "$(jq -n --argjson me "$(me)" --arg cursor "$cursor" '$me + (if $cursor == "" then {} else {cursor: ($cursor | tonumber)} end)')" | jq -c '{
+    call slack_poll "$(jq -n --argjson me "$(me)" --arg cursor "$cursor" '$me + (if $cursor == "" then {} else {cursor: ($cursor | tonumber)} end)')" | jq -c "$filesjq"' {
       cursor: (.cursor | tostring),
       events: [.events[] |
         "Slack message for \(.persona) from \(.from) <@\(.user)> in \(.where) (channel \(.channel), ts \(.ts), thread \(.thread_ts)\(if .in_thread then ", a reply in that thread" else "" end)).\n"
@@ -142,6 +162,7 @@ TEXT
            elif .reason == "named" then "You were named." + (if (.others | length) > 0 then " Other Factory bots here: \(.others | join(", "))." else "" end)
            elif .reason == "thread" then "This thread is yours."
            else "Nobody was named, and these Factory bots listen here too: \(.others | join(", ")). You are the one bot chosen to offer the choice: if this message asks for work, reply in its thread with one short line naming the bots and asking the person to say a name, and do nothing else. If it is not a request, do nothing." end)
+        + (files | if . == "" then "" else "\n" + . + " (download with: slack-bot file <id>)" end)
         + "\nMessage:\n\(.text)"]
     }'
     ;;

@@ -30,7 +30,10 @@ export const settings = () => ({
 // Slack's short transcript of an audio or video clip, when it has one.
 const TRANSCRIPT_MAX = 4000
 const preview = (file) => {
-  const text = file.transcription?.status === "complete" ? String(file.transcription.preview?.content ?? "").trim() : ""
+  const status = file.transcription?.status
+  // Slack transcribes after the clip is posted, so the event for a new clip often arrives before the transcript.
+  if (status === "processing") return { transcript_status: status }
+  const text = status === "complete" ? String(file.transcription.preview?.content ?? "").trim() : ""
   if (!text) return {}
   return { transcript: text.slice(0, TRANSCRIPT_MAX), transcript_truncated: Boolean(file.transcription.preview?.has_more) || text.length > TRANSCRIPT_MAX }
 }
@@ -41,6 +44,16 @@ const fileList = (files) =>
     .filter((file) => file?.id)
     .map((file) => ({ id: file.id, name: file.name ?? file.title ?? "", mimetype: file.mimetype ?? "", size: file.size ?? 0, ...preview(file) }))
 
+const ENTITIES = { amp: "&", lt: "<", gt: ">", nbsp: " " }
+// Repeats until nothing is left to remove, so a tag split around another tag does not survive.
+const stripTags = (text) => {
+  for (let previous; previous !== text; ) {
+    previous = text
+    text = text.replace(/<[^>]*>/g, "")
+  }
+  return text
+}
+
 // The text of a WebVTT document, without its header, cue timings, notes and tags.
 export const vttText = (vtt) =>
   String(vtt)
@@ -48,7 +61,7 @@ export const vttText = (vtt) =>
     .split(/\n{2,}/)
     .filter((block) => block.includes("-->"))
     .map((block) => block.split("\n").slice(block.split("\n").findIndex((line) => line.includes("-->")) + 1).join(" "))
-    .map((text) => text.replace(/<[^>]*>/g, "").replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/\s+/g, " ").trim())
+    .map((text) => stripTags(text).replace(/&(amp|lt|gt|nbsp);/g, (_, name) => ENTITIES[name]).replace(/\s+/g, " ").trim())
     .filter(Boolean)
     .join(" ")
 

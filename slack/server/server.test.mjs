@@ -201,7 +201,7 @@ test("a voice note's transcript reaches the bot with the event and in the histor
   assert.deepEqual(event.files, [
     { id: "F0000010", name: "F0000010.m4a", ...meta, transcript: "Please fix the login", transcript_truncated: true },
     { id: "F0000011", name: "F0000011.m4a", ...meta, transcript: "Thanks.", transcript_truncated: false },
-    { id: "F0000012", name: "F0000012.m4a", ...meta },
+    { id: "F0000012", name: "F0000012.m4a", ...meta, transcript_status: "processing" },
     { id: "F0000013", name: "F0000013.m4a", ...meta },
   ])
   const call = slack.call
@@ -270,4 +270,5 @@ test("captions become plain text", () => {
   assert.equal(vttText(vtt), "Please fix the login & signup bug.")
   assert.equal(vttText("WEBVTT\r\n\r\nNOTE a comment --> here\r\n\r\n00:01.000 --> 00:02.000 align:start\r\nline one\r\nline two\r\n"), "line one line two")
   assert.equal(vttText("not captions"), "")
+  assert.equal(vttText("WEBVTT\n\n00:01.000 --> 00:02.000\n<b>nested</b> &amp;lt; kept\n"), "nested &lt; kept")
 })

@@ -39,7 +39,8 @@ your situation. Handle it and end your turn; do not wait or poll.
   `slack-bot file <file id>`, which prints the saved path, and open that path to look at them.
 - A voice note or video clip that Slack has transcribed comes with a `Transcript of <file id>:` line below the
   `Files:` line. Read the transcript as what the person said. When it is marked cut short, get the whole text with
-  `slack-bot file <file id> --transcript`, which does not download the clip.
+  `slack-bot file <file id> --transcript`, which does not download the clip. When the line says Slack is still
+  transcribing, wait a few seconds and run that command before you answer; do not ask the person to type it out.
 
 ### Requests for work
 

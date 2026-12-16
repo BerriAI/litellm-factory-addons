@@ -27,9 +27,30 @@ export const settings = () => ({
   fileMaxBytes: Number(env("SLACK_FILE_MAX_BYTES", String(10 * 1024 * 1024))),
 })
 
+// Slack's short transcript of an audio or video clip, when it has one.
+const TRANSCRIPT_MAX = 4000
+const preview = (file) => {
+  const text = file.transcription?.status === "complete" ? String(file.transcription.preview?.content ?? "").trim() : ""
+  if (!text) return {}
+  return { transcript: text.slice(0, TRANSCRIPT_MAX), transcript_truncated: Boolean(file.transcription.preview?.has_more) || text.length > TRANSCRIPT_MAX }
+}
+
 // The metadata bots get for files attached to a message.
 const fileList = (files) =>
-  (files ?? []).filter((file) => file?.id).map((file) => ({ id: file.id, name: file.name ?? file.title ?? "", mimetype: file.mimetype ?? "", size: file.size ?? 0 }))
+  (files ?? [])
+    .filter((file) => file?.id)
+    .map((file) => ({ id: file.id, name: file.name ?? file.title ?? "", mimetype: file.mimetype ?? "", size: file.size ?? 0, ...preview(file) }))
+
+// The text of a WebVTT document, without its header, cue timings, notes and tags.
+export const vttText = (vtt) =>
+  String(vtt)
+    .replace(/\r\n?/g, "\n")
+    .split(/\n{2,}/)
+    .filter((block) => block.includes("-->"))
+    .map((block) => block.split("\n").slice(block.split("\n").findIndex((line) => line.includes("-->")) + 1).join(" "))
+    .map((text) => text.replace(/<[^>]*>/g, "").replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/\s+/g, " ").trim())
+    .filter(Boolean)
+    .join(" ")
 
 const MISSING_SCOPE = "the Slack app lacks the files:read scope. Add it to the app, reinstall the app to the workspace and try again."
 
@@ -221,8 +242,8 @@ export const tools = (config, store, slack) => {
     },
     slack_file: {
       description:
-        "Download one file posted in Slack, by its file id (as listed with a message). Only files shared in a channel, thread or direct message that a bot listens to. Returns name, mimetype, size and the content base64-encoded.",
-      schema: { type: "object", required: ["file"], properties: { file: { type: "string" } } },
+        "Download one file posted in Slack, by its file id (as listed with a message). Only files shared in a channel, thread or direct message that a bot listens to. Returns name, mimetype, size and the content base64-encoded. For an audio or video clip Slack has transcribed, also returns transcript (the full text when Slack offers it) and transcript_truncated. With content: false, returns only the metadata and transcript, without downloading the file.",
+      schema: { type: "object", required: ["file"], properties: { file: { type: "string" }, content: { type: "boolean" } } },
       run: async (input) => {
         const id = String(input.file ?? "").trim()
         if (!/^F[A-Z0-9]{6,}$/.test(id)) throw new Error("file must be a Slack file id such as F0123ABCDEF")
@@ -235,6 +256,8 @@ export const tools = (config, store, slack) => {
         const allowed = store.fileSeen(id) || shared.some((channel) => store.heard(channel)) || (inIm && store.heard("im"))
         if (!allowed) throw new Error(`File ${id} was not shared in a channel, thread or direct message that a Factory bot listens to, so it is not available.`)
         const limit = config.fileMaxBytes
+        const meta = { id, name: file.name, mimetype: file.mimetype, size: file.size, ...(await transcript(file, limit)) }
+        if (input.content === false) return meta
         const tooLarge = (size) => new Error(`File ${id} (${file.name}) is ${sizeText(size)}, larger than the ${sizeText(limit)} limit set by SLACK_FILE_MAX_BYTES.`)
         if (file.size > limit) throw tooLarge(file.size)
         const url = file.url_private_download ?? file.url_private
@@ -255,7 +278,7 @@ export const tools = (config, store, slack) => {
         // Without files:read Slack answers the download with its HTML sign-in page instead of the file.
         const html = /text\/html/i.test(response.headers.get("content-type") ?? "") || /^\s*<(!doctype html|html)/i.test(content.subarray(0, 64).toString("utf8"))
         if (html && !/html/i.test(file.mimetype ?? "")) throw new Error(`Cannot download file ${id}: Slack returned a sign-in page instead of the file, so ${MISSING_SCOPE}`)
-        return { id, name: file.name, mimetype: file.mimetype, size: content.length, content_base64: content.toString("base64") }
+        return { ...meta, size: content.length, content_base64: content.toString("base64") }
       },
     },
     slack_bots: {
@@ -265,6 +288,27 @@ export const tools = (config, store, slack) => {
         bots: await Promise.all(store.personas(config.leaseSeconds).map(async (bot) => ({ persona: bot.name, running: bot.live, listening: await describe(bot.name) }))),
       }),
     },
+  }
+
+  // The fullest transcript Slack offers: the WebVTT captions when the preview is cut short, else the preview.
+  // Slack documents vtt as the captions themselves; clips seen in practice carry a URL to them, so both are read.
+  async function transcript(file, limit) {
+    const status = file.transcription?.status
+    if (!status) return {}
+    const short = preview(file)
+    if (status !== "complete" || !file.vtt || short.transcript_truncated === false) return { transcript_status: status, ...short }
+    try {
+      let vtt = String(file.vtt)
+      if (/^https:\/\//.test(vtt)) {
+        const response = await slack.download(vtt)
+        if (!response.ok || Number(response.headers.get("content-length") ?? 0) > limit) throw new Error("unavailable")
+        vtt = await response.text()
+        if (vtt.length > limit) throw new Error("too large")
+      }
+      const text = vttText(vtt)
+      if (text) return { transcript_status: status, transcript: text, transcript_truncated: false }
+    } catch {}
+    return { transcript_status: status, ...short }
   }
 
   async function describe(name) {

@@ -37,6 +37,9 @@ your situation. Handle it and end your turn; do not wait or poll.
 - Read the thread with `slack-bot history` when you need what was said before.
 - When a message lists files (a `Files:` line, often screenshots), download the ones you need with
   `slack-bot file <file id>`, which prints the saved path, and open that path to look at them.
+- A voice note or video clip that Slack has transcribed comes with a `Transcript of <file id>:` line below the
+  `Files:` line. Read the transcript as what the person said. When it is marked cut short, get the whole text with
+  `slack-bot file <file id> --transcript`, which does not download the clip.
 
 ### Requests for work
 

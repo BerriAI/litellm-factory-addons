@@ -19,7 +19,10 @@ slack-bot: make this session a bot in Slack
                                        Recent messages of a channel or of one thread, oldest first.
   slack-bot file <file id> [--out <path>]
                                        Download a file listed with a message and print where it was saved
-                                       (by default under ~/.factory/slack-bot/files/).
+                                       (by default under ~/.factory/slack-bot/files/), then the full transcript
+                                       of a voice note or video clip if Slack has one.
+  slack-bot file <file id> --transcript
+                                       Print only the full transcript of a clip, without downloading it.
   slack-bot stop                       Stop being a bot and free the name.
 
 A target is a channel (name, #name or id), a thread (a Slack message link or <channel id>:<ts>), or `dms` for
@@ -59,7 +62,10 @@ targets() {
 }
 # Formats the files listed with a message: "Files: F0123 image.png (image/png, 75 KB)".
 filesjq='def size: if . < 1024 then "\(.) B" elif . < 1048576 then "\(. / 1024 | round) KB" else "\((. / 104857.6 | round) / 10) MB" end;
-def files: [(.files // [])[] | "\(.id) \(.name) (\(.mimetype), \(.size | size))"] | if length == 0 then "" else "Files: " + join(", ") end;'
+def files: [(.files // [])[] | "\(.id) \(.name) (\(.mimetype), \(.size | size))"] | if length == 0 then "" else "Files: " + join(", ") end;
+def transcripts: [(.files // [])[] | select(.transcript) | "Transcript of \(.id)\(if .transcript_truncated then " (cut short; the full text: slack-bot file \(.id) --transcript)" else "" end): \(.transcript)"] | join("\n");'
+# Prints the transcript of a file, or why it has none.
+transcriptjq='if .transcript then "Transcript of \(.id)\(if .transcript_truncated then " (cut short by Slack)" else "" end): \(.transcript)" elif .transcript_status then "No transcript of \(.id): the Slack transcription status is \(.transcript_status)." else empty end'
 listening() { jq -r '"\(.persona) listens to: \(if (.listening | length) == 0 then "nothing yet" else (.listening | join(", ")) end)"'; }
 
 case "${1:-}" in
@@ -128,14 +134,20 @@ TEXT
     done
     call slack_history "$(jq -n --arg channel "$channel" --arg thread "$thread" --argjson limit "$limit" \
       '{channel: $channel, limit: $limit} + (if $thread == "" then {} else {thread_ts: $thread} end)')" \
-      | jq -r "$filesjq"' .messages[] | "[ts \(.ts)\(if .thread_ts and .thread_ts != .ts then ", thread \(.thread_ts)" else "" end)] \(.from)\(if .user then " <@\(.user)>" else "" end): \(.text)\(files | if . == "" then "" else "\n  " + . end)"'
+      | jq -r "$filesjq"' .messages[] | "[ts \(.ts)\(if .thread_ts and .thread_ts != .ts then ", thread \(.thread_ts)" else "" end)] \(.from)\(if .user then " <@\(.user)>" else "" end): \(.text)\(files | if . == "" then "" else "\n  " + . end)\(transcripts | if . == "" then "" else "\n  " + (split("\n") | join("\n  ")) end)"'
     ;;
   file)
     shift; id="${1:?usage: slack-bot file <file id> [--out <path>]}"; shift
-    out=""
+    out=""; only=false
     while [ $# -gt 0 ]; do
-      case "$1" in --out) out="${2:?}"; shift 2 ;; *) fail "unknown option $1" ;; esac
+      case "$1" in --out) out="${2:?}"; shift 2 ;; --transcript) only=true; shift ;; *) fail "unknown option $1" ;; esac
     done
+    if [ "$only" = true ]; then
+      result="$(call slack_file "$(jq -n --arg file "$id" '{file: $file, content: false}')")"
+      text="$(printf '%s' "$result" | jq -r "$transcriptjq")"
+      printf '%s\n' "${text:-$id has no transcript.}"
+      exit 0
+    fi
     result="$(call slack_file "$(jq -n --arg file "$id" '{file: $file}')")"
     if [ -z "$out" ]; then
       out="$state/files/$id-$(printf '%s' "$result" | jq -j '.name // "file"' | tr -c 'A-Za-z0-9._-' '_')"
@@ -143,6 +155,7 @@ TEXT
     mkdir -p "$(dirname "$out")"
     printf '%s' "$result" | jq -j .content_base64 | base64 -d > "$out"
     echo "$out"
+    printf '%s' "$result" | jq -r "$transcriptjq"
     ;;
   stop)
     bot="$(name)"
@@ -163,6 +176,7 @@ TEXT
            elif .reason == "thread" then "This thread is yours."
            else "Nobody was named, and these Factory bots listen here too: \(.others | join(", ")). You are the one bot chosen to offer the choice: if this message asks for work, reply in its thread with one short line naming the bots and asking the person to say a name, and do nothing else. If it is not a request, do nothing." end)
         + (files | if . == "" then "" else "\n" + . + " (download with: slack-bot file <id>)" end)
+        + (transcripts | if . == "" then "" else "\n" + . end)
         + "\nMessage:\n\(.text)"]
     }'
     ;;

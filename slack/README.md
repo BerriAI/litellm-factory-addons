@@ -49,7 +49,7 @@ Access is per server, not per channel or per developer. LiteLLM decides which ke
 
 The pull request permission is an instruction to the agent, not an enforced control. A child started for someone else's request still holds the developer's GitHub credential and is only told not to use it for writes.
 
-Files posted in a message (screenshots, mostly) are listed with it by id, name, type and size, and `slack-bot file <id>` downloads one into the session so the agent can look at it. The server only hands out files shared in a channel, thread or direct message that some bot listens to, and refuses files over the size limit.
+Files posted in a message (screenshots, mostly) are listed with it by id, name, type and size, and `slack-bot file <id>` downloads one into the session so the agent can look at it. A voice note or video clip that Slack has transcribed is listed with the short transcript Slack attaches to the file, marked when Slack cut it short. `slack-bot file <id>` also prints the full transcript, read from the clip's WebVTT captions when Slack has them, and `slack-bot file <id> --transcript` prints only that, without downloading the clip (the `slack_file` tool with `content: false`). A clip Slack has not transcribed has no transcript line. The server only hands out files shared in a channel, thread or direct message that some bot listens to, and refuses files over the size limit.
 
 The hint in a shared channel is posted by an agent, so it waits if that agent is in the middle of something.
 

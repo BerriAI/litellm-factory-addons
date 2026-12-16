@@ -1,0 +1,61 @@
+name: slack-image
+
+# Builds the Factory Slack server and pushes it to the litellm-factory/slack registry in the LiteLLM dev account.
+# The image is tagged with the short commit SHA; the deployment in BerriAI/litellm-ops pins that tag.
+on:
+  push:
+    branches: [main]
+    paths:
+      - slack/server/**
+      - .github/workflows/slack-image.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: slack-image-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: us-west-1
+  AWS_ROLE: arn:aws:iam::439158074652:role/litellm-factory-sessions-build
+  REPOSITORY: litellm-factory/slack
+
+jobs:
+  build:
+    # The push role trusts main only.
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.AWS_ROLE }}
+          aws-region: ${{ env.AWS_REGION }}
+      - id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+      - id: tag
+        run: |
+          tag=$(git rev-parse --short=7 HEAD)
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          # The registry is immutable, so a tag that already exists is skipped.
+          if aws ecr describe-images --repository-name "$REPOSITORY" --image-ids imageTag="$tag" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.tag.outputs.exists == 'false'
+        uses: docker/setup-buildx-action@v3
+      - if: steps.tag.outputs.exists == 'false'
+        uses: docker/build-push-action@v6
+        with:
+          context: slack/server
+          platforms: linux/amd64
+          push: true
+          provenance: false
+          tags: ${{ steps.ecr.outputs.registry }}/${{ env.REPOSITORY }}:${{ steps.tag.outputs.tag }}

@@ -3,7 +3,7 @@ import assert from "node:assert/strict"
 import http from "node:http"
 import { route } from "./route.mjs"
 import { open } from "./store.mjs"
-import { handler, ingest, tools } from "./server.mjs"
+import { handler, ingest, tools, vttText } from "./server.mjs"
 
 const listener = (name, extra = {}) => ({ name, thread: "", live: true, since: 1, ...extra })
 
@@ -172,4 +172,103 @@ test("an HTML sign-in page instead of the file, or a missing scope, says files:r
   const call = slack.call
   slack.call = async (method) => (method === "files.info" ? Promise.reject(new Error("Slack files.info failed: missing_scope")) : call(method))
   await assert.rejects(catalog.slack_file.run({ file: "F0000006" }), /lacks the files:read scope/)
+})
+
+const clip = (id, transcription, extra = {}) => ({
+  id,
+  name: `${id}.m4a`,
+  mimetype: "audio/mp4",
+  size: png.length,
+  url_private_download: `https://files.example/${id}`,
+  subtype: "slack_audio",
+  transcription,
+  ...extra,
+})
+const vtt = "WEBVTT\n\n1\n00:00:00.000 --> 00:00:02.000\n<v Ana>Please fix</v>\n\n2\n00:00:02.000 --> 00:00:04.500\nthe login &amp; signup bug.\n"
+
+test("a voice note's transcript reaches the bot with the event and in the history", async () => {
+  const { store, slack, config, catalog } = rig()
+  await catalog.slack_listen.run({ persona: "Alice", session: "s1", channels: ["C0000001"] })
+  const files = [
+    clip("F0000010", { status: "complete", locale: "en-US", preview: { content: "Please fix the login", has_more: true } }),
+    clip("F0000011", { status: "complete", locale: "en-US", preview: { content: "Thanks.", has_more: false } }),
+    clip("F0000012", { status: "processing" }),
+    clip("F0000013", { status: "none", preview: { content: "" } }),
+  ]
+  await ingest(config, store, slack, { type: "message", subtype: "file_share", channel: "C0000001", channel_type: "channel", user: "U1", ts: "6.1", text: "", files })
+  const [event] = (await catalog.slack_poll.run({ persona: "Alice", session: "s1", cursor: 0 })).events
+  const meta = { mimetype: "audio/mp4", size: png.length }
+  assert.deepEqual(event.files, [
+    { id: "F0000010", name: "F0000010.m4a", ...meta, transcript: "Please fix the login", transcript_truncated: true },
+    { id: "F0000011", name: "F0000011.m4a", ...meta, transcript: "Thanks.", transcript_truncated: false },
+    { id: "F0000012", name: "F0000012.m4a", ...meta, transcript_status: "processing" },
+    { id: "F0000013", name: "F0000013.m4a", ...meta },
+  ])
+  const call = slack.call
+  slack.call = async (method, body) => (method === "conversations.history" ? { messages: [{ ts: "6.1", user: "U1", text: "", files }] } : call(method, body))
+  const history = await catalog.slack_history.run({ channel: "C0000001" })
+  assert.deepEqual(history.messages[0].files, event.files)
+})
+
+test("slack_file returns the full transcript from the captions, with or without the content", async () => {
+  const { slack, catalog } = rig()
+  await catalog.slack_listen.run({ persona: "Alice", session: "s1", channels: ["C0000001"] })
+  const transcription = { status: "complete", locale: "en-US", preview: { content: "Please fix", has_more: true } }
+  slack.files.F0000020 = clip("F0000020", transcription, { channels: ["C0000001"], vtt: "https://files.example/F0000020.vtt" })
+  slack.downloads["https://files.example/F0000020"] = served(png, "audio/mp4")
+  slack.downloads["https://files.example/F0000020.vtt"] = served(vtt, "text/vtt")
+  const got = await catalog.slack_file.run({ file: "F0000020" })
+  assert.equal(got.transcript, "Please fix the login & signup bug.")
+  assert.equal(got.transcript_truncated, false)
+  assert.equal(got.transcript_status, "complete")
+  assert.deepEqual(Buffer.from(got.content_base64, "base64"), png)
+  // Without the content, even a clip whose download would fail still gives its transcript.
+  slack.downloads["https://files.example/F0000020"] = () => assert.fail("must not download")
+  assert.deepEqual(await catalog.slack_file.run({ file: "F0000020", content: false }), {
+    id: "F0000020",
+    name: "F0000020.m4a",
+    mimetype: "audio/mp4",
+    size: png.length,
+    transcript_status: "complete",
+    transcript: "Please fix the login & signup bug.",
+    transcript_truncated: false,
+  })
+  // Captions given inline are read as they are.
+  slack.files.F0000021 = clip("F0000021", transcription, { channels: ["C0000001"], vtt })
+  assert.equal((await catalog.slack_file.run({ file: "F0000021", content: false })).transcript, "Please fix the login & signup bug.")
+  // A preview Slack did not cut short is the whole transcript already.
+  slack.files.F0000022 = clip("F0000022", { status: "complete", preview: { content: "Thanks.", has_more: false } }, { channels: ["C0000001"], vtt: "https://files.example/F0000022.vtt" })
+  slack.downloads["https://files.example/F0000022.vtt"] = () => assert.fail("must not download")
+  assert.equal((await catalog.slack_file.run({ file: "F0000022", content: false })).transcript, "Thanks.")
+})
+
+test("slack_file falls back to the preview when the captions cannot be read, and says when there is no transcript", async () => {
+  const { slack, catalog } = rig()
+  await catalog.slack_listen.run({ persona: "Alice", session: "s1", channels: ["C0000001"] })
+  const transcription = { status: "complete", preview: { content: "Please fix", has_more: true } }
+  slack.files.F0000030 = clip("F0000030", transcription, { channels: ["C0000001"], vtt: "https://files.example/F0000030.vtt" })
+  slack.downloads["https://files.example/F0000030.vtt"] = () => new Response("gone", { status: 404 })
+  const got = await catalog.slack_file.run({ file: "F0000030", content: false })
+  assert.equal(got.transcript, "Please fix")
+  assert.equal(got.transcript_truncated, true)
+  // Captions over the size limit are not read either.
+  slack.downloads["https://files.example/F0000030.vtt"] = served("WEBVTT\n\n00:00.000 --> 00:01.000\n" + "x".repeat(5000), "text/vtt")
+  assert.equal((await catalog.slack_file.run({ file: "F0000030", content: false })).transcript, "Please fix")
+  slack.files.F0000031 = clip("F0000031", { status: "processing" }, { channels: ["C0000001"] })
+  assert.deepEqual(await catalog.slack_file.run({ file: "F0000031", content: false }), {
+    id: "F0000031",
+    name: "F0000031.m4a",
+    mimetype: "audio/mp4",
+    size: png.length,
+    transcript_status: "processing",
+  })
+  slack.files.F0000032 = slackFile("F0000032", { channels: ["C0000001"] })
+  assert.equal("transcript_status" in (await catalog.slack_file.run({ file: "F0000032", content: false })), false)
+})
+
+test("captions become plain text", () => {
+  assert.equal(vttText(vtt), "Please fix the login & signup bug.")
+  assert.equal(vttText("WEBVTT\r\n\r\nNOTE a comment --> here\r\n\r\n00:01.000 --> 00:02.000 align:start\r\nline one\r\nline two\r\n"), "line one line two")
+  assert.equal(vttText("not captions"), "")
+  assert.equal(vttText("WEBVTT\n\n00:01.000 --> 00:02.000\n<b>nested</b> &amp;lt; kept\n"), "nested &lt; kept")
 })

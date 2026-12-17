@@ -68,6 +68,9 @@ export const vttText = (vtt) =>
 const MISSING_SCOPE = "the Slack app lacks the files:read scope. Add it to the app, reinstall the app to the workspace and try again."
 
 
+// Empty values are left out of Slack calls, except these, where an empty value means something: status "" clears it.
+const KEEP_EMPTY = { "assistant.threads.setStatus": ["status"] }
+
 export const slackClient = (config, store) => {
   const call = async (method, body, token = config.botToken) => {
     for (let attempt = 0; ; attempt++) {
@@ -75,7 +78,11 @@ export const slackClient = (config, store) => {
         method: "POST",
         // Form encoding, because Slack's read methods ignore arguments sent as JSON.
         headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/x-www-form-urlencoded; charset=utf-8" },
-        body: new URLSearchParams(Object.entries(body ?? {}).filter(([, value]) => value !== undefined && value !== "").map(([key, value]) => [key, String(value)])),
+        body: new URLSearchParams(
+          Object.entries(body ?? {})
+            .filter(([key, value]) => value !== undefined && (value !== "" || KEEP_EMPTY[method]?.includes(key)))
+            .map(([key, value]) => [key, String(value)]),
+        ),
       })
       if (response.status === 429 && attempt < 8) {
         await new Promise((resolve) => setTimeout(resolve, 1000 * Number(response.headers.get("retry-after") ?? 1)))

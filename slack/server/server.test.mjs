@@ -6,7 +6,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { route } from "./route.mjs"
 import { open } from "./store.mjs"
-import { handler, ingest, tools, vttText, working, WORKING_REFRESH } from "./server.mjs"
+import { handler, ingest, slackClient, tools, vttText, working, WORKING_REFRESH } from "./server.mjs"
 
 const listener = (name, extra = {}) => ({ name, thread: "", live: true, since: 1, ...extra })
 
@@ -408,4 +408,31 @@ test("working is refused outside a thread, and a Slack failure is a warning that
   const post = await catalog.slack_post.run({ persona: "Alice", channel: "C0000001", thread_ts: "1.1", text: "done" })
   assert.equal(posted.length, 1)
   assert.match(post.warning, /working status: .*ratelimited/)
+})
+
+test("a clear reaches Slack with an empty status in the form body, and other empty values are still left out", async (t) => {
+  const requests = []
+  const api = http
+    .createServer(async (request, response) => {
+      let raw = ""
+      for await (const chunk of request) raw += chunk
+      requests.push({ method: request.url.slice(1), body: new URLSearchParams(raw) })
+      response.writeHead(200, { "Content-Type": "application/json" })
+      response.end(JSON.stringify({ ok: true, ts: "7.7" }))
+    })
+    .listen(0)
+  t.after(() => api.close())
+  const config = { api: `http://127.0.0.1:${api.address().port}`, botToken: "xoxb-test", leaseSeconds: 60, people: [], peopleChannels: [] }
+  const store = open(":memory:")
+  const catalog = tools(config, store, slackClient(config, store))
+  await catalog.slack_working.run(alice)
+  await catalog.slack_working.run({ ...alice, off: true })
+  await catalog.slack_post.run({ persona: "Alice", channel: "C0000001", thread_ts: "", text: "top level" })
+  const statuses = requests.filter((r) => r.method === "assistant.threads.setStatus").map((r) => Object.fromEntries(r.body))
+  assert.deepEqual(statuses, [
+    { channel_id: "C0000001", thread_ts: "1.1", status: "is working on it", username: "Alice" },
+    { channel_id: "C0000001", thread_ts: "1.1", status: "" },
+  ])
+  const post = requests.find((r) => r.method === "chat.postMessage").body
+  assert.equal(post.has("thread_ts"), false)
 })

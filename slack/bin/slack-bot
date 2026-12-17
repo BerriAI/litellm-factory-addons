@@ -15,6 +15,11 @@ slack-bot: make this session a bot in Slack
   slack-bot who                        Every Factory bot and where each listens.
   slack-bot say <channel> [--thread <ts>] <text>
                                        Post as this bot. Text is Slack mrkdwn; `-` reads it from stdin.
+  slack-bot working <channel> --thread <ts> [text]
+                                       Show "<name> is working on it" (or <name> <text>) under a thread until
+                                       this bot posts there, an hour passes or the bot stops. Run again to keep it.
+  slack-bot working <channel> --thread <ts> --off
+                                       Clear it.
   slack-bot history <channel> [--thread <ts>] [--limit <n>]
                                        Recent messages of a channel or of one thread, oldest first.
   slack-bot file <file id> [--out <path>]
@@ -126,7 +131,21 @@ TEXT
     [ "$text" = - ] && text="$(cat)"
     call slack_post "$(jq -n --arg persona "$(name)" --arg channel "$channel" --arg text "$text" --arg thread "$thread" \
       '{persona: $persona, channel: $channel, text: $text} + (if $thread == "" then {} else {thread_ts: $thread} end)')" \
-      | jq -r '"Posted in \(.channel), thread \(.thread_ts)."'
+      | jq -r '"Posted in \(.channel), thread \(.thread_ts).\(if .warning then " Warning: \(.warning)" else "" end)"'
+    ;;
+  working)
+    usage_working="usage: slack-bot working <channel> --thread <ts> [text] | --off"
+    shift; channel="${1:?$usage_working}"; shift
+    thread=""; off=false; text=""
+    while [ $# -gt 0 ]; do
+      case "$1" in --thread) thread="${2:?$usage_working}"; shift 2 ;; --off) off=true; shift ;; *) text="${text:+$text }$1"; shift ;; esac
+    done
+    [ -n "$thread" ] || fail "the working status shows only in a thread; give it with --thread <ts>. $usage_working"
+    call slack_working "$(jq -n --argjson me "$(me)" --arg channel "$channel" --arg thread "$thread" --arg text "$text" --argjson off "$off" \
+      '$me + {channel: $channel, thread_ts: $thread, off: $off} + (if $text == "" then {} else {text: $text} end)')" \
+      | jq -r 'if .warning then "Slack did not take the status: \(.warning)"
+        elif .working then "Showing \"\(.persona) \(.text)\" in thread \(.thread_ts) until you post there, run --off, an hour passes or the bot stops."
+        else "No working status in thread \(.thread_ts) now." end'
     ;;
   history)
     shift; channel="${1:?usage: slack-bot history <channel> [--thread <ts>] [--limit <n>]}"; shift

@@ -68,6 +68,9 @@ export const vttText = (vtt) =>
 const MISSING_SCOPE = "the Slack app lacks the files:read scope. Add it to the app, reinstall the app to the workspace and try again."
 
 
+// Empty values are left out of Slack calls, except these, where an empty value means something: status "" clears it.
+const KEEP_EMPTY = { "assistant.threads.setStatus": ["status"] }
+
 export const slackClient = (config, store) => {
   const call = async (method, body, token = config.botToken) => {
     for (let attempt = 0; ; attempt++) {
@@ -75,7 +78,11 @@ export const slackClient = (config, store) => {
         method: "POST",
         // Form encoding, because Slack's read methods ignore arguments sent as JSON.
         headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/x-www-form-urlencoded; charset=utf-8" },
-        body: new URLSearchParams(Object.entries(body ?? {}).filter(([, value]) => value !== undefined && value !== "").map(([key, value]) => [key, String(value)])),
+        body: new URLSearchParams(
+          Object.entries(body ?? {})
+            .filter(([key, value]) => value !== undefined && (value !== "" || KEEP_EMPTY[method]?.includes(key)))
+            .map(([key, value]) => [key, String(value)]),
+        ),
       })
       if (response.status === 429 && attempt < 8) {
         await new Promise((resolve) => setTimeout(resolve, 1000 * Number(response.headers.get("retry-after") ?? 1)))
@@ -125,6 +132,91 @@ export const slackClient = (config, store) => {
   }
 }
 
+// The working status a bot shows in a Slack thread ("Alice is working on it"), through assistant.threads.setStatus.
+// Slack keeps one status per thread per app, drops it after two minutes without a refresh, and clears it when the app
+// posts in the thread. The server keeps each status in the store and sends it again until it ends.
+const WORKING_TEXT = "is working on it"
+// A status ends this long after it was last set,
+const WORKING_LIMIT = 3600
+// or once its bot's session has stopped polling for this long.
+const WORKING_GRACE = 300
+// How often live statuses are sent again, well inside Slack's two minutes.
+export const WORKING_REFRESH = 60
+
+// Where a status can show, as setStatus arguments. Only threads in channels for now; direct messages are the place to
+// extend once the app's Messages tab is enabled.
+const statusPlace = (channel, thread) => {
+  if (!thread) throw new Error("A working status shows only in a thread. Give the ts of the thread (thread_ts, or --thread in slack-bot).")
+  if (channel.startsWith("D")) throw new Error("A working status shows only in channel threads; direct messages are not supported yet.")
+  return { channel_id: channel, thread_ts: thread }
+}
+
+export const working = (store, slack, log = console.log) => {
+  const now = () => Math.floor(Date.now() / 1000)
+  const live = (row) => row.expires_at > now() && row.holder === row.session && now() - row.seen < WORKING_GRACE
+  const send = (channel, thread, status, name) =>
+    slack.call("assistant.threads.setStatus", { ...statusPlace(channel, thread), status, ...(status && { username: name }) })
+  // After a status ends in a thread, shows the newest live one left there, or clears the thread's status.
+  const settle = (channel, thread) => {
+    const next = store.working({ channel, thread }).find(live)
+    return next ? send(channel, thread, next.text, next.name) : send(channel, thread, "")
+  }
+  const warn = (promise) => promise.then(() => undefined, (error) => error.message)
+  let sweeping = false
+  return {
+    // Returns a warning when Slack refused the status; the status is then not kept.
+    start: async (name, session, channel, thread, text) => {
+      statusPlace(channel, thread)
+      store.work(channel, thread, name, session, text, WORKING_LIMIT)
+      const warning = await warn(send(channel, thread, text, name))
+      if (warning) store.unwork(channel, thread, name)
+      return warning
+    },
+    stop: async (name, channel, thread) => {
+      statusPlace(channel, thread)
+      if (store.unwork(channel, thread, name)) return warn(settle(channel, thread))
+    },
+    // Slack clears a thread's status when the app posts there. The poster's status ends; another bot's is shown again.
+    posted: async (name, channel, thread) => {
+      const had = store.unwork(channel, thread, name)
+      if (had || store.working({ channel, thread }).some(live)) return warn(settle(channel, thread))
+    },
+    released: async (name) => {
+      const rows = store.working({ persona: name })
+      for (const row of rows) store.unwork(row.channel, row.thread, name)
+      for (const row of rows) await warn(settle(row.channel, row.thread))
+    },
+    // Ends statuses past their limit or whose bot stopped polling, and sends the newest live one of each thread again.
+    sweep: async () => {
+      if (sweeping) return
+      sweeping = true
+      try {
+        const rows = store.working()
+        const shown = new Set()
+        const ended = new Map()
+        for (const row of rows) {
+          const place = `${row.channel} ${row.thread}`
+          if (!live(row)) {
+            store.unwork(row.channel, row.thread, row.name)
+            ended.set(place, row)
+          } else if (!shown.has(place)) {
+            shown.add(place)
+            const failed = await warn(send(row.channel, row.thread, row.text, row.name))
+            if (failed) log(`slack: could not refresh the status of ${row.name} in ${place}: ${failed}`)
+          }
+        }
+        for (const [place, row] of ended) {
+          if (shown.has(place)) continue
+          const failed = await warn(send(row.channel, row.thread, ""))
+          if (failed) log(`slack: could not clear the status in ${place}: ${failed}`)
+        }
+      } finally {
+        sweeping = false
+      }
+    },
+  }
+}
+
 const THREAD_LINK = /\/archives\/([A-Z0-9]+)\/p(\d{10})(\d{6})/
 
 export const tools = (config, store, slack) => {
@@ -140,6 +232,7 @@ export const tools = (config, store, slack) => {
     store.claim(name, session, config.leaseSeconds)
     return name
   }
+  const status = working(store, slack)
   return {
     slack_listen: {
       description:
@@ -183,7 +276,10 @@ export const tools = (config, store, slack) => {
       },
       run: async (input) => {
         const name = owned(input)
-        if (input.all) return store.release(name), { persona: name, listening: [] }
+        if (input.all) {
+          await status.released(name)
+          return store.release(name), { persona: name, listening: [] }
+        }
         if (input.dms) store.unlisten(name, "im", "")
         if (input.thread) {
           const link = input.thread.match(THREAD_LINK)
@@ -225,7 +321,30 @@ export const tools = (config, store, slack) => {
         })
         // The first bot to post in a thread owns it: later replies there go to that bot.
         store.own(channel, input.thread_ts || sent.ts, name)
-        return { channel, ts: sent.ts, thread_ts: input.thread_ts || sent.ts }
+        const warning = input.thread_ts ? await status.posted(name, channel, input.thread_ts) : undefined
+        return { channel, ts: sent.ts, thread_ts: input.thread_ts || sent.ts, ...(warning && { warning: `the working status: ${warning}` }) }
+      },
+    },
+    slack_working: {
+      description: `Show that a bot is working, as a status under a thread ("Alice ${WORKING_TEXT}"), or with off: true clear it. Only in threads. The server keeps it showing until the bot posts in the thread, off is sent, an hour passes, or the bot stops; call again to keep it after posting.`,
+      schema: {
+        type: "object",
+        required: ["persona", "session", "channel", "thread_ts"],
+        properties: { persona: { type: "string" }, session: { type: "string" }, channel: { type: "string" }, thread_ts: { type: "string" }, text: { type: "string" }, off: { type: "boolean" } },
+      },
+      run: async (input) => {
+        const name = owned(input)
+        const thread = String(input.thread_ts ?? "").trim()
+        statusPlace(String(input.channel ?? ""), thread)
+        const channel = await slack.channelId(input.channel)
+        const result = { persona: name, channel, thread_ts: thread }
+        if (input.off) {
+          const warning = await status.stop(name, channel, thread)
+          return { ...result, working: false, ...(warning && { warning }) }
+        }
+        const text = String(input.text ?? "").trim().slice(0, 200) || WORKING_TEXT
+        const warning = await status.start(name, String(input.session), channel, thread, text)
+        return { ...result, working: !warning, text, ...(warning && { warning }) }
       },
     },
     slack_history: {
@@ -455,5 +574,10 @@ if (import.meta.main) {
   const slack = slackClient(config, store)
   socket(config, store, slack)
   setInterval(() => store.prune(), 3600_000).unref()
+  // Statuses kept across a restart are sent again at once, then refreshed or ended on a timer.
+  const status = working(store, slack)
+  const sweep = () => status.sweep().catch((error) => console.log(`slack: could not refresh working statuses: ${error.message}`))
+  void sweep()
+  setInterval(sweep, WORKING_REFRESH * 1000).unref()
   http.createServer(handler(config, tools(config, store, slack))).listen(config.port, () => console.log(`slack: MCP on :${config.port}/mcp`))
 }

@@ -12,6 +12,7 @@ export const open = (file) => {
     CREATE TABLE IF NOT EXISTS channels (name TEXT PRIMARY KEY, id TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS seen (channel TEXT NOT NULL, ts TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (channel, ts));
     CREATE TABLE IF NOT EXISTS files (id TEXT PRIMARY KEY, channel TEXT NOT NULL, at INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS working (channel TEXT NOT NULL, thread TEXT NOT NULL, persona TEXT NOT NULL, name TEXT NOT NULL, session TEXT NOT NULL, text TEXT NOT NULL, set_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, PRIMARY KEY (channel, thread, persona));
   `)
   const now = () => Math.floor(Date.now() / 1000)
   const key = (name) => name.toLowerCase()
@@ -54,6 +55,16 @@ export const open = (file) => {
     // Files posted in messages that some bot heard.
     file: (id, channel) => run("INSERT INTO files (id, channel, at) VALUES (?, ?, ?) ON CONFLICT (id) DO UPDATE SET at = excluded.at", id, channel, now()),
     fileSeen: (id) => Boolean(get("SELECT 1 AS yes FROM files WHERE id = ?", id)),
+    // Working statuses bots show in threads, newest first, each with the session that holds its persona now.
+    work: (channel, thread, name, session, text, seconds) =>
+      run("INSERT OR REPLACE INTO working (channel, thread, persona, name, session, text, set_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", channel, thread, key(name), name, session, text, now(), now() + seconds),
+    unwork: (channel, thread, name) => run("DELETE FROM working WHERE channel = ? AND thread = ? AND persona = ?", channel, thread, key(name)).changes > 0,
+    working: (where = {}) =>
+      all(
+        `SELECT w.channel, w.thread, w.name, w.session, w.text, w.set_at, w.expires_at, p.session AS holder, p.seen AS seen FROM working w LEFT JOIN personas p ON p.key = w.persona
+         WHERE (? IS NULL OR (w.channel = ? AND w.thread = ?)) AND (? IS NULL OR w.persona = ?) ORDER BY w.set_at DESC, w.rowid DESC`,
+        where.channel ?? null, where.channel ?? null, where.thread ?? null, where.persona === undefined ? null : key(where.persona), where.persona === undefined ? null : key(where.persona),
+      ),
     remember: (name, id) => run("INSERT INTO channels (name, id) VALUES (?, ?) ON CONFLICT (name) DO UPDATE SET id = excluded.id", name, id),
     channel: (name) => get("SELECT id FROM channels WHERE name = ?", name)?.id,
     prune: () => {

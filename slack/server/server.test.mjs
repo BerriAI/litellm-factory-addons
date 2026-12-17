@@ -1,9 +1,12 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
 import http from "node:http"
+import { mkdtempSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { route } from "./route.mjs"
 import { open } from "./store.mjs"
-import { handler, ingest, tools, vttText } from "./server.mjs"
+import { handler, ingest, tools, vttText, working, WORKING_REFRESH } from "./server.mjs"
 
 const listener = (name, extra = {}) => ({ name, thread: "", live: true, since: 1, ...extra })
 
@@ -41,14 +44,19 @@ test("nobody listening means nobody hears", () => {
   assert.deepEqual(route({ text: "hello", listeners: [] }).to, [])
 })
 
-const rig = () => {
-  const store = open(":memory:")
+const rig = (store = open(":memory:")) => {
   const posted = []
+  const statuses = []
   const slack = {
     files: {},
     downloads: {},
+    statusError: undefined,
     call: async (method, body) => {
       if (method === "chat.postMessage") return posted.push(body), { ts: `${1000 + posted.length}.000100` }
+      if (method === "assistant.threads.setStatus") {
+        if (slack.statusError) throw new Error(`Slack assistant.threads.setStatus failed: ${slack.statusError}`)
+        return statuses.push(body), {}
+      }
       if (method === "files.info") {
         if (!slack.files[body.file]) throw new Error("Slack files.info failed: file_not_found")
         return { file: slack.files[body.file] }
@@ -61,7 +69,7 @@ const rig = () => {
     channelId: async (target) => target,
   }
   const config = { leaseSeconds: 60, people: ["BTEST"], peopleChannels: ["C0000001"], bearer: "token", fileMaxBytes: 1024 }
-  return { store, slack, config, posted, catalog: tools(config, store, slack) }
+  return { store, slack, config, posted, statuses, catalog: tools(config, store, slack) }
 }
 
 test("listen, hear, post and follow the thread", async () => {
@@ -271,4 +279,133 @@ test("captions become plain text", () => {
   assert.equal(vttText("WEBVTT\r\n\r\nNOTE a comment --> here\r\n\r\n00:01.000 --> 00:02.000 align:start\r\nline one\r\nline two\r\n"), "line one line two")
   assert.equal(vttText("not captions"), "")
   assert.equal(vttText("WEBVTT\n\n00:01.000 --> 00:02.000\n<b>nested</b> &amp;lt; kept\n"), "nested &lt; kept")
+})
+
+// The working status. Date is mocked so the hour limit and the polling grace can pass.
+const workingRig = async (t, store) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1_800_000_000_000 })
+  const r = rig(store)
+  await r.catalog.slack_listen.run({ persona: "Alice", session: "s1", channels: ["C0000001"] })
+  const minutes = async (n, poll = true) => {
+    for (let i = 0; i < n; i++) {
+      t.mock.timers.tick(60_000)
+      if (poll) await r.catalog.slack_poll.run({ persona: "Alice", session: "s1", cursor: 0 })
+    }
+  }
+  const sweep = () => working(r.store, r.slack, () => undefined).sweep()
+  return { ...r, minutes, sweep }
+}
+const alice = { persona: "Alice", session: "s1", channel: "C0000001", thread_ts: "1.1" }
+const shown = (statuses) => statuses.map((body) => body.status)
+
+test("working sets the thread status under the bot's name, and the timer refreshes it", async (t) => {
+  const { catalog, statuses, store, minutes, sweep } = await workingRig(t)
+  const set = await catalog.slack_working.run(alice)
+  assert.deepEqual(set, { persona: "Alice", channel: "C0000001", thread_ts: "1.1", working: true, text: "is working on it" })
+  assert.deepEqual(statuses, [{ channel_id: "C0000001", thread_ts: "1.1", status: "is working on it", username: "Alice" }])
+  await minutes(WORKING_REFRESH / 60)
+  await sweep()
+  assert.deepEqual(statuses[1], statuses[0])
+  await catalog.slack_working.run({ ...alice, text: "is running the tests" })
+  assert.equal(statuses.at(-1).status, "is running the tests")
+  assert.equal(store.working().length, 1)
+})
+
+test("working --off clears the status, and so does a post by the bot in the thread", async (t) => {
+  const { catalog, statuses, store, sweep } = await workingRig(t)
+  await catalog.slack_working.run(alice)
+  assert.deepEqual(await catalog.slack_working.run({ ...alice, off: true }), { persona: "Alice", channel: "C0000001", thread_ts: "1.1", working: false })
+  assert.deepEqual(statuses.at(-1), { channel_id: "C0000001", thread_ts: "1.1", status: "" })
+  assert.equal(store.working().length, 0)
+  await catalog.slack_working.run(alice)
+  const post = await catalog.slack_post.run({ persona: "Alice", channel: "C0000001", thread_ts: "1.1", text: "On it." })
+  assert.equal(post.warning, undefined)
+  assert.equal(store.working().length, 0)
+  const count = statuses.length
+  await sweep()
+  assert.equal(statuses.length, count, "nothing left to refresh")
+  // A post elsewhere leaves a status alone, and a post with no status calls nothing.
+  await catalog.slack_working.run(alice)
+  await catalog.slack_post.run({ persona: "Alice", channel: "C0000001", thread_ts: "9.9", text: "other" })
+  await catalog.slack_post.run({ persona: "Alice", channel: "C0000001", text: "top level" })
+  assert.equal(store.working().length, 1)
+  assert.equal(statuses.length, count + 1)
+})
+
+test("a status ends after its hour, even while the bot keeps polling", async (t) => {
+  const { catalog, statuses, store, minutes, sweep } = await workingRig(t)
+  await catalog.slack_working.run(alice)
+  await minutes(59)
+  await sweep()
+  assert.equal(statuses.at(-1).status, "is working on it")
+  await minutes(1)
+  await sweep()
+  assert.deepEqual(statuses.at(-1), { channel_id: "C0000001", thread_ts: "1.1", status: "" })
+  assert.equal(store.working().length, 0)
+})
+
+test("a status ends when the bot's session stops polling", async (t) => {
+  const { catalog, statuses, store, minutes, sweep } = await workingRig(t)
+  await catalog.slack_working.run(alice)
+  await minutes(4, false)
+  await sweep()
+  assert.equal(statuses.at(-1).status, "is working on it", "still inside the grace")
+  await minutes(1, false)
+  await sweep()
+  assert.equal(statuses.at(-1).status, "")
+  assert.equal(store.working().length, 0)
+})
+
+test("stopping the bot clears its statuses", async (t) => {
+  const { catalog, statuses, store } = await workingRig(t)
+  await catalog.slack_working.run(alice)
+  await catalog.slack_working.run({ ...alice, thread_ts: "2.2" })
+  await catalog.slack_unlisten.run({ persona: "Alice", session: "s1", all: true })
+  assert.deepEqual(statuses.slice(-2).map((body) => [body.thread_ts, body.status]), [["2.2", ""], ["1.1", ""]])
+  assert.equal(store.working().length, 0)
+})
+
+test("statuses survive a restart and the timer sends them again", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "slack-working-"))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const file = join(dir, "slack.db")
+  const first = await workingRig(t, open(file))
+  await first.catalog.slack_working.run({ ...alice, text: "is deploying" })
+  // A new server process on the same database.
+  const second = rig(open(file))
+  await working(second.store, second.slack, () => undefined).sweep()
+  assert.deepEqual(second.statuses, [{ channel_id: "C0000001", thread_ts: "1.1", status: "is deploying", username: "Alice" }])
+})
+
+test("two bots in one thread: the newest status shows, and the other comes back when it ends", async (t) => {
+  const { catalog, statuses, minutes, sweep } = await workingRig(t)
+  await catalog.slack_listen.run({ persona: "Bob", session: "s2", channels: ["C0000001"] })
+  await catalog.slack_working.run(alice)
+  t.mock.timers.tick(1000)
+  await catalog.slack_working.run({ ...alice, persona: "Bob", session: "s2", text: "is reviewing" })
+  await catalog.slack_poll.run({ persona: "Bob", session: "s2", cursor: 0 })
+  await minutes(1)
+  await sweep()
+  assert.deepEqual([statuses.at(-1).username, statuses.at(-1).status], ["Bob", "is reviewing"], "one refresh per thread, the newest")
+  await catalog.slack_post.run({ persona: "Bob", channel: "C0000001", thread_ts: "1.1", text: "done" })
+  assert.deepEqual([statuses.at(-1).username, statuses.at(-1).status], ["Alice", "is working on it"])
+})
+
+test("working is refused outside a thread, and a Slack failure is a warning that never fails a post", async (t) => {
+  const { catalog, statuses, store, slack, posted } = await workingRig(t)
+  await assert.rejects(catalog.slack_working.run({ ...alice, thread_ts: undefined }), /only in a thread/)
+  await assert.rejects(catalog.slack_working.run({ ...alice, thread_ts: "" }), /only in a thread/)
+  await assert.rejects(catalog.slack_working.run({ ...alice, channel: "D0000001" }), /not supported yet/)
+  assert.equal(statuses.length, 0)
+  slack.statusError = "channel_not_found"
+  const refused = await catalog.slack_working.run(alice)
+  assert.equal(refused.working, false)
+  assert.match(refused.warning, /channel_not_found/)
+  assert.equal(store.working().length, 0)
+  slack.statusError = undefined
+  await catalog.slack_working.run(alice)
+  slack.statusError = "ratelimited"
+  const post = await catalog.slack_post.run({ persona: "Alice", channel: "C0000001", thread_ts: "1.1", text: "done" })
+  assert.equal(posted.length, 1)
+  assert.match(post.warning, /working status: .*ratelimited/)
 })

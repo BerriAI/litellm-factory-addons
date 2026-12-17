@@ -46,7 +46,8 @@ your situation. Handle it and end your turn; do not wait or poll.
 
 For each feature request or task, do not do the work yourself; you stay free to talk.
 
-1. Reply in the thread that you are on it.
+1. Reply in the thread that you are on it, then run `slack-bot working <channel> --thread <ts>` so the thread shows
+   you are working. Posting in the thread clears it; while the work goes on, run it again after each post.
 2. Start a child session for it with `factory spawn`, giving the child the whole request, the repository, and what
    to hand back. Start as many children as there are requests.
 3. Add a line to the ledger under Requests: channel and thread, who asked, what, the child's session id, state.
